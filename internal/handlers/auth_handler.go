@@ -181,6 +181,7 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 		// Validate SMS configuration
 		if h.config.SMS.Method == "url" && h.config.SMS.ESMSQK == "" {
 			log.Printf("ERROR: ERROR: SMS API key (DIALOG_SMS_ESMSQK) is not configured")
+			h.rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, "sms_not_configured")
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error":   "sms_not_configured",
 				"message": "SMS gateway is not properly configured. Please contact support.",
@@ -191,6 +192,7 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 
 		if h.config.SMS.Mask == "" {
 			log.Printf("ERROR: ERROR: SMS Mask (DIALOG_SMS_MASK) is not configured")
+			h.rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, "sms_not_configured")
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error":   "sms_not_configured",
 				"message": "SMS gateway is not properly configured. Please contact support.",
@@ -215,6 +217,7 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 			log.Printf("ERROR: ERROR: Failed to send SMS to %s: %v", phone, err)
 			log.Printf("ERROR: Error type: %T", err)
 			log.Printf("ERROR: Full error details: %+v", err)
+			h.rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, "sms_send_failed")
 			errorMsg := fmt.Sprintf("Failed to send OTP: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error":   "sms_send_failed",
@@ -246,6 +249,21 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 		"otp":        otp, // Only in development mode
 		"mode":       "development",
 	})
+}
+
+// rollbackUndeliveredOTP cleans up after an OTP that was generated but never
+// reached the user: it deletes the OTP and gives back the phone's rate-limit
+// slot, so SMS gateway failures don't lock users out. The IP-based rate limit
+// record is kept on purpose to protect the gateway from abuse. Cleanup errors
+// are logged and never change the response sent to the client.
+func (h *AuthHandler) rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, reason string) {
+	if err := h.otpService.DiscardOTP(phone, otp); err != nil {
+		log.Printf("WARN: could not discard undelivered OTP for %s: %v", phone, err)
+	}
+	if err := h.rateLimitService.UndoPhoneOTPRequest(phone); err != nil {
+		log.Printf("WARN: could not undo phone rate limit for %s: %v", phone, err)
+	}
+	h.auditService.LogOTPRequest(phone, clientIP, userAgent, false, reason)
 }
 
 // VerifyOTP handles POST /api/v1/auth/verify-otp

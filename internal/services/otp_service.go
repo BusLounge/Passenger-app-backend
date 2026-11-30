@@ -143,6 +143,22 @@ func (s *OTPService) InvalidateOTP(phone string) error {
 	return nil
 }
 
+// DiscardOTP deletes an unused OTP that was never delivered (e.g. the SMS
+// gateway failed). It deletes rather than marking it verified, so failed
+// sends never show up as verified OTPs.
+func (s *OTPService) DiscardOTP(phone, otp string) error {
+	query := `
+		DELETE FROM otp_verifications
+		WHERE phone = $1 AND otp_code = $2 AND verified = false
+	`
+
+	if _, err := s.db.Exec(query, phone, otp); err != nil {
+		return fmt.Errorf("failed to discard OTP: %w", err)
+	}
+
+	return nil
+}
+
 // GetRemainingAttempts returns the number of remaining validation attempts
 func (s *OTPService) GetRemainingAttempts(phone string) (int, error) {
 	otpRecord, err := s.getOTPRecord(phone)

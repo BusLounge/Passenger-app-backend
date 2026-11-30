@@ -61,6 +61,28 @@ type LoginRequest struct {
 	Password string `json:"password"`
 }
 
+// FlexString accepts a JSON string, number, boolean or null and stores it as a
+// string. Dialog's API returns errCode as a string in some responses and as a
+// number in others (e.g. failed logins), which broke strict string decoding.
+type FlexString string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (f *FlexString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		*f = FlexString(s)
+		return nil
+	}
+	// Number, boolean, etc.: keep the raw JSON text (e.g. 104 -> "104").
+	*f = FlexString(string(trimmed))
+	return nil
+}
+
 // LoginResponse represents the login response structure
 type LoginResponse struct {
 	Status     string      `json:"status"`
@@ -68,7 +90,7 @@ type LoginResponse struct {
 	Token      string      `json:"token"`
 	Expiration int         `json:"expiration"` // Token expiry in seconds
 	UserData   interface{} `json:"userData"`
-	ErrCode    string      `json:"errCode"`
+	ErrCode    FlexString  `json:"errCode"`
 }
 
 // SMSRecipient represents a single SMS recipient
@@ -97,7 +119,7 @@ type SendSMSResponse struct {
 		InvalidNumbers     int         `json:"invalidNumbers"`
 		MaskBlockedNumbers int         `json:"mask_blocked_numbers"`
 	} `json:"data"`
-	ErrCode string `json:"errCode"`
+	ErrCode FlexString `json:"errCode"`
 }
 
 // CheckStatusRequest represents campaign status check request
@@ -112,8 +134,8 @@ type CheckStatusResponse struct {
 	Data    struct {
 		CampaignStatus string `json:"campaign_status"` // pending, running, completed
 	} `json:"data"`
-	ErrCode       string `json:"errCode"`
-	TransactionID int64  `json:"transaction_id"`
+	ErrCode       FlexString `json:"errCode"`
+	TransactionID int64      `json:"transaction_id"`
 }
 
 // GetAccessToken logs in and retrieves an access token
