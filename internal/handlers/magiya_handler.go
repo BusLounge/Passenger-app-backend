@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -60,6 +61,14 @@ func (h *MagiyaHandler) GetSchedules(c *gin.Context) {
 	
 	schedulesJSON, err := h.service.GetSchedules(rawQuery)
 	if err != nil {
+		if errors.Is(err, services.ErrMagiyaUnavailable) {
+			// Magiya failed recently; answer immediately instead of waiting again.
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"status":  "error",
+				"message": "Magiya schedules are temporarily unavailable",
+			})
+			return
+		}
 		h.logger.WithError(err).Error("Failed to fetch Magiya schedules proxy")
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",

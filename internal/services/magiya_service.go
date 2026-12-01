@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -54,23 +55,56 @@ type scheduleCacheEntry struct {
 	expiry time.Time
 }
 
+const (
+	// magiyaRequestTimeout caps every call to Magiya so a slow or down Magiya
+	// server can never hang our handlers (http.Get has no timeout at all).
+	magiyaRequestTimeout = 8 * time.Second
+
+	// magiyaOutageCooldown is how long we skip calling Magiya after it failed,
+	// answering from stale cache or ErrMagiyaUnavailable straight away instead
+	// of making every search wait for another timeout.
+	magiyaOutageCooldown = 60 * time.Second
+
+	// magiyaPublicBaseURL serves the unauthenticated endpoints
+	// (get-stations, v2/get-schedules, get-seat-map).
+	magiyaPublicBaseURL = "https://stage.magiya.lk/merchant/api"
+
+	schedulesCacheTTL = 2 * time.Minute
+)
+
+// ErrMagiyaUnavailable is returned while Magiya is in its outage cooldown and
+// no cached data is available.
+var ErrMagiyaUnavailable = errors.New("magiya service temporarily unavailable")
+
 // MagiyaService handles interactions with the Magiya Merchant API
 type MagiyaService struct {
-	logger         *logrus.Logger
-	merchantID     string
-	appID          string
-	secretKey      string
-	authToken      string
-	tokenExpiry    time.Time
-	apiBaseURL     string
+	logger     *logrus.Logger
+	merchantID string
+	appID      string
+	secretKey  string
+	apiBaseURL string
 
-	cachedStations []byte
-	parsedStations []MagiyaStation
-	cacheExpiry    time.Time
-	
-	schedulesCache map[string]scheduleCacheEntry
+	// publicBaseURL is magiyaPublicBaseURL; a field only so tests can point it
+	// at a local server.
+	publicBaseURL string
+	httpClient    *http.Client
 
-	mu             sync.RWMutex
+	// Stations (guarded by mu). Never held during network calls.
+	mu                sync.RWMutex
+	cachedStations    []byte
+	parsedStations    []MagiyaStation
+	cacheExpiry       time.Time
+	stationsDownUntil time.Time
+
+	// Schedules (guarded by schedMu). Never held during network calls.
+	schedMu            sync.Mutex
+	schedulesCache     map[string]scheduleCacheEntry
+	schedulesDownUntil time.Time
+
+	// Auth token for tracking APIs (guarded by tokenMu).
+	tokenMu     sync.Mutex
+	authToken   string
+	tokenExpiry time.Time
 }
 
 // NewMagiyaService creates a new Magiya service
@@ -98,143 +132,162 @@ func NewMagiyaService(logger *logrus.Logger) *MagiyaService {
 		appID:          appID,
 		secretKey:      secretKey,
 		apiBaseURL:     apiBaseURL,
+		publicBaseURL:  magiyaPublicBaseURL,
+		httpClient:     &http.Client{Timeout: magiyaRequestTimeout},
 		schedulesCache: make(map[string]scheduleCacheEntry),
 	}
 }
 
-// GetStations returns the list of all Magiya stations (cached for 7 days)
-func (s *MagiyaService) GetStations() ([]byte, error) {
-	s.mu.RLock()
-	if s.cachedStations != nil && time.Now().Before(s.cacheExpiry) {
-		defer s.mu.RUnlock()
-		return s.cachedStations, nil
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Double check pattern
-	if s.cachedStations != nil && time.Now().Before(s.cacheExpiry) {
-		return s.cachedStations, nil
-	}
-
-	s.logger.Info("Fetching Magiya stations from external API...")
-	
-	// Fetch from Magiya API
-	resp, err := http.Get("https://stage.magiya.lk/merchant/api/get-stations")
+// fetchMagiyaJSON GETs a public Magiya URL with the shared timeout and returns
+// the body when the response is 200 with valid JSON. outage reports whether
+// the failure means Magiya itself is unreachable or broken (network error,
+// timeout or 5xx), as opposed to a bad request.
+func (s *MagiyaService) fetchMagiyaJSON(fullURL string) (body []byte, outage bool, err error) {
+	resp, err := s.httpClient.Get(fullURL)
 	if err != nil {
-		s.logger.WithError(err).Error("Failed to fetch stations from Magiya API")
-		// Fallback to stale cache if API is down but we have some data
-		if s.cachedStations != nil {
-			s.logger.Warn("Falling back to stale local cache for Magiya stations.")
-			return s.cachedStations, nil
-		}
-		return nil, fmt.Errorf("failed to fetch magiya stations: %w", err)
+		return nil, true, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		s.logger.WithField("status_code", resp.StatusCode).Error("Magiya API returned non-200 status")
-		if s.cachedStations != nil {
-			return s.cachedStations, nil
-		}
-		return nil, fmt.Errorf("magiya API returned status %d", resp.StatusCode)
-	}
-
-	bodyBytes, err := io.ReadAll(resp.Body)
+	body, err = io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return nil, true, fmt.Errorf("failed to read response body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.StatusCode >= 500, fmt.Errorf("magiya API returned status %d", resp.StatusCode)
+	}
+	if !json.Valid(body) {
+		return nil, false, fmt.Errorf("magiya API returned raw invalid JSON")
+	}
+	return body, false, nil
+}
+
+// GetStations returns the list of all Magiya stations (cached for 7 days).
+// The lock is never held while calling Magiya, so a slow Magiya cannot block
+// station lookups that can be served from memory.
+func (s *MagiyaService) GetStations() ([]byte, error) {
+	now := time.Now()
+
+	s.mu.RLock()
+	cached := s.cachedStations
+	fresh := cached != nil && now.Before(s.cacheExpiry)
+	down := now.Before(s.stationsDownUntil)
+	s.mu.RUnlock()
+
+	if fresh {
+		return cached, nil
+	}
+	if down {
+		if cached != nil {
+			return cached, nil
+		}
+		return nil, ErrMagiyaUnavailable
 	}
 
-	// Validate it's JSON
-	if !json.Valid(bodyBytes) {
-		return nil, fmt.Errorf("magiya API returned raw invalid JSON")
+	s.logger.Info("Fetching Magiya stations from external API...")
+	bodyBytes, outage, err := s.fetchMagiyaJSON(s.publicBaseURL + "/get-stations")
+	if err != nil {
+		s.logger.WithError(err).Error("Failed to fetch stations from Magiya API")
+		if outage {
+			s.mu.Lock()
+			s.stationsDownUntil = time.Now().Add(magiyaOutageCooldown)
+			s.mu.Unlock()
+		}
+		// Fallback to stale cache if API is down but we have some data
+		if cached != nil {
+			s.logger.Warn("Falling back to stale local cache for Magiya stations.")
+			return cached, nil
+		}
+		return nil, fmt.Errorf("failed to fetch magiya stations: %w", err)
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	// Update Cache (7 days expiry)
 	s.cachedStations = bodyBytes
 	s.cacheExpiry = time.Now().Add(7 * 24 * time.Hour)
+	s.stationsDownUntil = time.Time{}
 
 	// Parse stations slice into memory for fast spatial lookup
 	s.parseStationsSlice(bodyBytes)
-	
+
 	s.logger.Info("Successfully cached Magiya stations")
 	return s.cachedStations, nil
 }
 
-// GetSchedules proxies a query to the Magiya API and caches the response for 2 minutes.
+// GetSchedules proxies a query to the Magiya API and caches the response for
+// 2 minutes. Calls are capped at magiyaRequestTimeout, and after an outage
+// Magiya is not called again for magiyaOutageCooldown (stale cache is served
+// if available, otherwise ErrMagiyaUnavailable is returned immediately).
 func (s *MagiyaService) GetSchedules(queryString string) ([]byte, error) {
-	s.mu.RLock()
+	now := time.Now()
+
+	s.schedMu.Lock()
 	entry, exists := s.schedulesCache[queryString]
-	s.mu.RUnlock()
+	down := now.Before(s.schedulesDownUntil)
+	s.schedMu.Unlock()
 
-	if exists && time.Now().Before(entry.expiry) {
+	if exists && now.Before(entry.expiry) {
 		return entry.data, nil
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Double check
-	entry, exists = s.schedulesCache[queryString]
-	if exists && time.Now().Before(entry.expiry) {
-		return entry.data, nil
+	if down {
+		if exists {
+			return entry.data, nil
+		}
+		return nil, ErrMagiyaUnavailable
 	}
 
-	magiyaURL := "https://stage.magiya.lk/merchant/api/v2/get-schedules"
+	magiyaURL := s.publicBaseURL + "/v2/get-schedules"
 	if queryString != "" {
 		magiyaURL = magiyaURL + "?" + queryString
 	}
 
 	s.logger.WithField("url", magiyaURL).Info("Proxying request to Magiya /get-schedules API...")
 
-	resp, err := http.Get(magiyaURL)
+	bodyBytes, outage, err := s.fetchMagiyaJSON(magiyaURL)
 	if err != nil {
 		s.logger.WithError(err).Error("Failed to fetch schedules from Magiya API")
+		if outage {
+			s.schedMu.Lock()
+			s.schedulesDownUntil = time.Now().Add(magiyaOutageCooldown)
+			s.schedMu.Unlock()
+			s.logger.Warnf("Magiya looks down; skipping schedule calls for %s", magiyaOutageCooldown)
+		}
 		if exists { // fallback to stale cache
 			s.logger.Warn("Falling back to stale local cache for Magiya schedules")
 			return entry.data, nil
 		}
 		return nil, fmt.Errorf("failed to fetch magiya schedules: %w", err)
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		s.logger.WithField("status_code", resp.StatusCode).Error("Magiya schedules API returned non-200 status")
-		if exists {
-			return entry.data, nil
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+
+	// Drop long-expired entries so the cache doesn't grow forever.
+	for key, e := range s.schedulesCache {
+		if time.Since(e.expiry) > 10*time.Minute {
+			delete(s.schedulesCache, key)
 		}
-		return nil, fmt.Errorf("magiya API returned status %d", resp.StatusCode)
 	}
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read magiya response body: %w", err)
-	}
-
-	if !json.Valid(bodyBytes) {
-		return nil, fmt.Errorf("magiya API returned raw invalid JSON")
-	}
-
-	// Cache for 2 minutes
 	s.schedulesCache[queryString] = scheduleCacheEntry{
 		data:   bodyBytes,
-		expiry: time.Now().Add(2 * time.Minute),
+		expiry: time.Now().Add(schedulesCacheTTL),
 	}
+	s.schedulesDownUntil = time.Time{}
 
 	return bodyBytes, nil
 }
 
 // GetSeatLayout proxies the seat layout request to Magiya Merchant V2 get-seat-map endpoint
 func (s *MagiyaService) GetSeatLayout(queryString string) ([]byte, error) {
-	magiyaURL := "https://stage.magiya.lk/merchant/api/get-seat-map"
+	magiyaURL := s.publicBaseURL + "/get-seat-map"
 	if queryString != "" {
 		magiyaURL = magiyaURL + "?" + queryString
 	}
 
 	s.logger.WithField("url", magiyaURL).Info("Proxying request to Magiya /get-seat-map API...")
-	resp, err := http.Get(magiyaURL)
+	resp, err := s.httpClient.Get(magiyaURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to call Magiya API: %w", err)
 	}
@@ -452,16 +505,10 @@ type magiyaTokenResponse struct {
 
 // GetAuthToken requests or returns cached authorization token from Magiya
 func (s *MagiyaService) GetAuthToken(forceRefresh bool) (string, error) {
-	s.mu.RLock()
-	if !forceRefresh && s.authToken != "" && time.Now().Before(s.tokenExpiry) {
-		token := s.authToken
-		s.mu.RUnlock()
-		return token, nil
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Separate lock from stations/schedules, so a slow token request only
+	// delays other token requests (and never longer than magiyaRequestTimeout).
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
 
 	if !forceRefresh && s.authToken != "" && time.Now().Before(s.tokenExpiry) {
 		return s.authToken, nil
@@ -476,8 +523,7 @@ func (s *MagiyaService) GetAuthToken(forceRefresh bool) (string, error) {
 
 	s.logger.Info("Requesting new authorization token from Magiya...")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(authURL)
+	resp, err := s.httpClient.Get(authURL)
 	if err != nil {
 		s.logger.WithError(err).Error("Failed to reach Magiya auth endpoint")
 		return "", fmt.Errorf("magiya auth request failed: %w", err)
@@ -528,8 +574,7 @@ func (s *MagiyaService) callMagiyaAuthAPI(method, endpoint, queryParams string, 
 			req.Header.Set("Content-Type", contentType)
 		}
 
-		client := &http.Client{Timeout: 10 * time.Second}
-		res, resErr := client.Do(req)
+		res, resErr := s.httpClient.Do(req)
 		if resErr != nil {
 			return nil, 0, resErr
 		}
