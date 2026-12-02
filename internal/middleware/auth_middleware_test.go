@@ -99,6 +99,8 @@ func TestAuthMiddleware_InvalidAuthFormat(t *testing.T) {
 		{"Wrong prefix", "Basic some-token"},
 		{"Empty Bearer", "Bearer "},
 		{"No token", "Bearer"},
+		{"Single character", "x"},
+		{"Long non-Bearer value", "Basic dXNlcm5hbWU6cGFzc3dvcmQtdGhhdC1pcy1sb25n"},
 	}
 
 	for _, tt := range tests {

@@ -1,6 +1,6 @@
 # Makefile for SmartTransit SMS Authentication Backend
 
-.PHONY: help build run test clean docker-build docker-run generate-secrets install-deps dev db-clear verify-deployment prepare-deployment quick-start deployment-guide check-env deployment-status check fmt vet lint install-tools
+.PHONY: help build run test ci clean docker-build docker-run generate-secrets install-deps dev db-clear verify-deployment prepare-deployment quick-start deployment-guide check-env deployment-status check fmt vet lint install-tools
 
 # Variables
 APP_NAME=sms-auth-backend
@@ -21,6 +21,7 @@ help:
 	@echo "  make test-coverage   - Run tests with coverage"
 	@echo "  make lint            - Run linter"
 	@echo "  make check           - Run fmt, vet, and test"
+	@echo "  make ci              - Run the same checks as GitHub Actions CI"
 	@echo "  make fmt             - Format code"
 	@echo "  make vet             - Vet code"
 	@echo ""
@@ -137,6 +138,14 @@ vet:
 # Run all checks (fmt, vet, test)
 check: fmt vet test
 	@echo "All checks passed!"
+
+# Same checks as .github/workflows/ci.yml (does not modify files)
+ci:
+	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "Needs gofmt:"; echo "$$unformatted"; exit 1; fi
+	go vet ./...
+	go build ./...
+	go test -race -covermode=atomic -coverprofile=coverage.out ./...
+	@go tool cover -func=coverage.out | tail -1
 
 # Install development tools
 install-tools:
