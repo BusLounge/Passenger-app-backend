@@ -6,10 +6,11 @@ import (
 	"log"
 
 	_ "github.com/lib/pq"
+	"github.com/smarttransit/sms-auth-backend/tools/internal/dbenv"
 )
 
 func main() {
-	db, err := sql.Open("postgres", "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres")
+	db, err := sql.Open("postgres", dbenv.URL())
 	if err != nil {
 		log.Fatal(err)
 	}

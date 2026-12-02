@@ -7,10 +7,11 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	_ "github.com/lib/pq"
+	"github.com/smarttransit/sms-auth-backend/tools/internal/dbenv"
 )
 
 func main() {
-	db, err := sqlx.Connect("postgres", "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres?sslmode=disable")
+	db, err := sqlx.Connect("postgres", dbenv.URL())
 	if err != nil {
 		panic(err)
 	}

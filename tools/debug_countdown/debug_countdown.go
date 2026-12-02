@@ -9,10 +9,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/smarttransit/sms-auth-backend/tools/internal/dbenv"
 )
 
 func main() {
-	connUrl := "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres"
+	connUrl := dbenv.URL()
 	conn, err := pgx.Connect(context.Background(), connUrl)
 	if err != nil {
 		log.Fatalf("Unable to connect to database: %v", err)

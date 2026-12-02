@@ -8,10 +8,11 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	_ "github.com/lib/pq"
+	"github.com/smarttransit/sms-auth-backend/tools/internal/dbenv"
 )
 
 func main() {
-	dbURL := "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres"
+	dbURL := dbenv.URL()
 	db, err := sqlx.Connect("postgres", dbURL)
 	if err != nil {
 		log.Fatal(err)

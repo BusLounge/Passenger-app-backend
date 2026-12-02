@@ -9,10 +9,11 @@ import (
 	"os"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/smarttransit/sms-auth-backend/tools/internal/dbenv"
 )
 
 func main() {
-	connUrl := "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres"
+	connUrl := dbenv.URL()
 
 	config, err := pgx.ParseConfig(connUrl)
 	if err != nil {

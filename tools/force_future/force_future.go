@@ -9,10 +9,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/smarttransit/sms-auth-backend/tools/internal/dbenv"
 )
 
 func main() {
-	config, err := pgx.ParseConfig("postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres")
+	config, err := pgx.ParseConfig(dbenv.URL())
 	if err != nil {
 		log.Fatalf("ParseConfig failed: %v", err)
 	}
