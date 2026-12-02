@@ -32,7 +32,6 @@ func TestIsValidForDate_ValidityRange(t *testing.T) {
 }
 
 func TestIsValidForDate_LastDayWithTimeOfDay(t *testing.T) {
-	t.Skip("known bug: valid_until is compared as midnight, so the last day is dropped once a time of day is present")
 	// Trip generation passes time.Now()-based dates, which carry a time of day.
 	s := TripSchedule{IsActive: true, RecurrenceType: RecurrenceDaily, ValidUntil: ptr(day(2026, 1, 20))}
 	assert.True(t, s.IsValidForDate(day(2026, 1, 20).Add(18*time.Hour)))
@@ -66,14 +65,12 @@ func TestIsValidForDate_Interval(t *testing.T) {
 }
 
 func TestIsValidForDate_IntervalCountsCalendarDays(t *testing.T) {
-	t.Skip("known bug: interval counts 24-hour blocks since created_at instead of calendar days")
 	s := TripSchedule{IsActive: true, RecurrenceType: RecurrenceInterval,
 		RecurrenceInterval: ptr(2), CreatedAt: day(2026, 1, 10).Add(15 * time.Hour)}
 	assert.True(t, s.IsValidForDate(day(2026, 1, 12)), "two calendar days after creation")
 }
 
 func TestIsValidForDate_IntervalDayBeforeCreation(t *testing.T) {
-	t.Skip("known bug: a date up to 24h before created_at truncates to day 0 and matches")
 	s := TripSchedule{IsActive: true, RecurrenceType: RecurrenceInterval,
 		RecurrenceInterval: ptr(2), CreatedAt: day(2026, 1, 10).Add(15 * time.Hour)}
 	assert.False(t, s.IsValidForDate(day(2026, 1, 9).Add(18*time.Hour)))
@@ -125,14 +122,12 @@ func TestGetNextOccurrences_Interval(t *testing.T) {
 }
 
 func TestGetNextOccurrences_IntervalStopsAtValidUntil(t *testing.T) {
-	t.Skip("known bug: interval schedules ignore valid_until (and is_active)")
 	s := TripSchedule{IsActive: true, RecurrenceType: RecurrenceInterval, RecurrenceInterval: ptr(3),
 		CreatedAt: futureStart, ValidFrom: futureStart, ValidUntil: ptr(day(2100, 1, 2))}
 	assert.Len(t, s.GetNextOccurrences(7), 1)
 }
 
 func TestGetNextOccurrences_ZeroIntervalDoesNotPanic(t *testing.T) {
-	t.Skip("known bug: recurrence_interval 0 divides by zero")
 	s := TripSchedule{IsActive: true, RecurrenceType: RecurrenceInterval, RecurrenceInterval: ptr(0),
 		CreatedAt: futureStart, ValidFrom: futureStart}
 	assert.NotPanics(t, func() { assert.Empty(t, s.GetNextOccurrences(1)) })

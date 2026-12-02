@@ -347,15 +347,13 @@ func (s *PAYableService) InitiatePayment(params *InitiatePaymentParams) (*PAYabl
 
 	// Log the request payload for debugging
 	s.logger.WithFields(logrus.Fields{
-		"invoice_id":          params.InvoiceID,
-		"amount":              params.Amount,
-		"currency":            params.CurrencyCode,
-		"customer_email":      customerEmail,
-		"customer_phone":      customerPhone,
-		"billing_country":     "LK",
-		"shipping_included":   billingStreet,
-		"merchant_key_prefix": s.config.MerchantKey[:10],
-		"full_request":        string(jsonBody),
+		"invoice_id":        params.InvoiceID,
+		"amount":            params.Amount,
+		"currency":          params.CurrencyCode,
+		"customer_email":    customerEmail,
+		"customer_phone":    customerPhone,
+		"billing_country":   "LK",
+		"shipping_included": billingStreet,
 	}).Info("PAYable full request payload")
 
 	resp, err := s.client.Post(endpointURL, "application/json", bytes.NewBuffer(jsonBody))

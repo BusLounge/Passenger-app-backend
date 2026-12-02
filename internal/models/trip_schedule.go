@@ -298,6 +298,11 @@ func (r *CreateTripScheduleRequest) Validate() error {
 	return nil
 }
 
+// CalendarDay drops the time of day so that dates compare by day.
+func CalendarDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+
 // IsValidForDate checks if the schedule is valid for a specific date
 func (s *TripSchedule) IsValidForDate(date time.Time) bool {
 	if !s.IsActive {
@@ -305,11 +310,11 @@ func (s *TripSchedule) IsValidForDate(date time.Time) bool {
 	}
 
 	// For backward compatibility: Check if date is within valid range (old system)
-	if !s.ValidFrom.IsZero() && date.Before(s.ValidFrom) {
+	if !s.ValidFrom.IsZero() && CalendarDay(date).Before(CalendarDay(s.ValidFrom)) {
 		return false
 	}
 
-	if s.ValidUntil != nil && date.After(*s.ValidUntil) {
+	if s.ValidUntil != nil && CalendarDay(date).After(CalendarDay(*s.ValidUntil)) {
 		return false
 	}
 
@@ -334,7 +339,7 @@ func (s *TripSchedule) IsValidForDate(date time.Time) bool {
 		if s.RecurrenceInterval == nil || *s.RecurrenceInterval <= 0 {
 			return false
 		}
-		daysDiff := int(date.Sub(s.CreatedAt).Hours() / 24)
+		daysDiff := int(CalendarDay(date).Sub(CalendarDay(s.CreatedAt)).Hours() / 24)
 		return daysDiff >= 0 && daysDiff%*s.RecurrenceInterval == 0
 	case RecurrenceSpecificDates:
 		// Deprecated: for backward compatibility only
@@ -365,26 +370,11 @@ func (s *TripSchedule) GetNextOccurrences(n int) []time.Time {
 		currentDate = s.ValidFrom
 	}
 
-	// For interval type, we can optimize by directly calculating occurrences
-	if s.RecurrenceType == RecurrenceInterval && s.RecurrenceInterval != nil {
-		interval := *s.RecurrenceInterval
-		// Find the next occurrence from creation date
-		daysSinceCreation := int(currentDate.Sub(s.CreatedAt).Hours() / 24)
-		daysUntilNext := interval - (daysSinceCreation % interval)
-		if daysUntilNext == interval {
-			daysUntilNext = 0 // Today is an occurrence
-		}
-
-		nextDate := currentDate.AddDate(0, 0, daysUntilNext)
-		for i := 0; i < n; i++ {
-			dates = append(dates, nextDate)
-			nextDate = nextDate.AddDate(0, 0, interval)
-		}
-		return dates
-	}
-
-	// For daily and weekly, iterate through days
+	// Iterate through days, far enough to find n occurrences of a long interval
 	maxDays := 365
+	if s.RecurrenceInterval != nil {
+		maxDays = max(maxDays, n**s.RecurrenceInterval)
+	}
 	dayCount := 0
 
 	for len(dates) < n && dayCount < maxDays {

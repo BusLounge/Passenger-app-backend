@@ -34,7 +34,6 @@ func TestRoutePermit_IsExpiringSoon(t *testing.T) {
 }
 
 func TestRoutePermit_IsExpiringSoon_LastDay(t *testing.T) {
-	t.Skip("known bug: a permit in its last 24 hours is not reported as expiring")
 	p := RoutePermit{ExpiryDate: time.Now().Add(12 * time.Hour)}
 	assert.True(t, p.IsExpiringSoon())
 }

@@ -101,7 +101,6 @@ func TestPAYableInitiatePayment_NotConfigured(t *testing.T) {
 }
 
 func TestPAYableInitiatePayment_ShortMerchantKeyDoesNotPanic(t *testing.T) {
-	t.Skip("known bug: MerchantKey[:10] panics on keys shorter than 10 characters")
 	s, _, _ := newTestPayable("short", 200, payableOK)
 	assert.NotPanics(t, func() { _, _ = s.InitiatePayment(testPaymentParams()) })
 }
