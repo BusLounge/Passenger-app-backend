@@ -13,7 +13,8 @@ import (
 // Priority order:
 // 1. X-Real-IP header (most specific, set by reverse proxies like Nginx)
 // 2. X-Forwarded-For header (comma-separated list, first IP is the client)
-//    - Used by Choreo platform and standard load balancers
+//   - Used by Choreo platform and standard load balancers
+//
 // 3. Gin's ClientIP() (fallback for direct connections)
 //
 // Examples:

@@ -16,7 +16,7 @@ func main() {
 	}
 
 	type Col struct {
-		Conname string `db:"conname"`
+		Conname    string `db:"conname"`
 		Constraint string `db:"pg_get_constraintdef"`
 		IsNullable string `db:"is_nullable"`
 	}

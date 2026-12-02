@@ -723,7 +723,6 @@ func (h *LoungeBookingHandler) GetLoungeRecommendationStats(c *gin.Context) {
 	})
 }
 
-
 // CreateLoungeBooking handles POST /api/v1/lounge-bookings
 func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 	userCtx, exists := middleware.GetUserContext(c)
@@ -830,8 +829,6 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 	booking.LoungeAddress.String = lounge.Address
 	booking.LoungeAddress.Valid = true
 
-
-
 	// Handle scheduled departure
 	if req.ScheduledDeparture != nil {
 		scheduledDeparture, err := time.Parse(time.RFC3339, *req.ScheduledDeparture)
@@ -864,7 +861,6 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 		booking.SpecialRequests.String = *req.SpecialRequests
 		booking.SpecialRequests.Valid = true
 	}
-
 
 	// Handle promo code
 	if req.PromoCode != nil {
@@ -942,7 +938,7 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 	var basePriceFloat, discountFloat float64
 	basePriceFloat, _ = strconv.ParseFloat(basePrice, 64)
 	discountFloat, _ = strconv.ParseFloat(booking.DiscountAmount, 64)
-	
+
 	totalAmount := basePriceFloat + preOrderTotal - discountFloat
 	booking.TotalAmount = strconv.FormatFloat(totalAmount, 'f', 2, 64)
 
@@ -1975,7 +1971,7 @@ func (h *LoungeBookingHandler) PayLoungeOrder(c *gin.Context) {
 				})
 				return
 			}
-			
+
 			orderTotal, parseErr := strconv.ParseFloat(order.TotalAmount, 64)
 			if parseErr != nil {
 				c.JSON(http.StatusInternalServerError, ErrorResponse{

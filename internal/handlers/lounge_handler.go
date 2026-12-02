@@ -632,7 +632,9 @@ func (h *LoungeHandler) DeleteLounge(c *gin.Context) {
 // Query params: state (string), limit (int), include_all (bool)
 // @Summary Get all active lounges
 // @Description Retrieves all active lounges with optional state filter and limit.
-//             Routes are loaded in a single JOIN query (no N+1 problem).
+//
+//	Routes are loaded in a single JOIN query (no N+1 problem).
+//
 // @Tags Lounges
 // @Produce json
 // @Param state       query string false "Filter by state/province"
@@ -768,7 +770,6 @@ func (h *LoungeHandler) GetAllActiveLounges(c *gin.Context) {
 		"total":   len(response),
 	})
 }
-
 
 // GetDistinctStates handles GET /api/v1/lounges/states
 // @Summary Get all distinct states with active lounges
@@ -1191,7 +1192,6 @@ func (h *LoungeHandler) GetLoungesByRouteNear(c *gin.Context) {
 		"total":     len(response),
 	})
 }
-
 
 // GetLoungesNearStop handles GET /api/v1/lounges/near-stop/:routeId/:stopId
 // @Summary Get lounges near a passenger's selected stop

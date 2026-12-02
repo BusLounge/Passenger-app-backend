@@ -74,10 +74,10 @@ func (s *complaintService) GetUserComplaints(userID uuid.UUID) ([]models.Complai
 // UpdateStatus modifies an existing complaint's status and activity
 func (s *complaintService) UpdateStatus(id uuid.UUID, status string, activity *string) error {
 	validStatuses := map[string]bool{
-		"Pending":    true,
+		"Pending":     true,
 		"In Progress": true,
-		"Resolved":   true,
-		"Rejected":   true,
+		"Resolved":    true,
+		"Rejected":    true,
 	}
 
 	if !validStatuses[status] {

@@ -331,7 +331,7 @@ func main() {
 		appBookingRepo,
 		scheduledTripRepo,
 		tripSeatRepo,
-		
+
 		busOwnerRouteRepo,
 		walletService,
 		smsGateway,
@@ -397,7 +397,6 @@ func main() {
 		logger,
 	)
 	logger.Info("Booking Orchestration system initialized")
-
 
 	// Initialize Complaints System
 	logger.Info(" Initializing Complaints system...")
@@ -641,7 +640,7 @@ func main() {
 			lounges.GET("/near-stop/:routeId/:stopId", loungeHandler.GetLoungesNearStop)
 			// Using the 'near-stop' pattern to bypass Choreo gateway restrictions
 			lounges.GET("/near-stop/discovery/:id", loungeBookingHandler.GetLoungeTransportOptions)
-			
+
 			// BYPASS FOR PAYHERE WEBHOOK
 			logger.Info("  POST /api/v1/lounges/near-stop/webhook/payhere (public)")
 			lounges.POST("/near-stop/webhook/payhere", bookingOrchestratorHandler.PayHereWebhook)

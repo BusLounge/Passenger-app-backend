@@ -30,11 +30,11 @@ func (r *refundRepository) CreateRefund(refund *models.Refund) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, created_at
 	`
-	err := r.db.QueryRowx(query, 
-		refund.BookingID, refund.LegID, refund.TransactionID, 
+	err := r.db.QueryRowx(query,
+		refund.BookingID, refund.LegID, refund.TransactionID,
 		refund.Amount, refund.Reason, refund.Status, refund.RefundReference,
 	).StructScan(refund)
-	
+
 	if err != nil {
 		return fmt.Errorf("failed to create refund record: %w", err)
 	}

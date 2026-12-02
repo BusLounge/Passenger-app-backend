@@ -61,7 +61,7 @@ func (h *ComplaintHandler) GetAllComplaints(c *gin.Context) {
 func (h *ComplaintHandler) GetUserComplaints(c *gin.Context) {
 	userIDStr, exists := c.Get("user_id")
 	if !exists {
-		// Fallback to query if bypassing JWT context 
+		// Fallback to query if bypassing JWT context
 		userIDStr = c.Query("user_id")
 		if userIDStr == "" {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "User ID required in context or query"})

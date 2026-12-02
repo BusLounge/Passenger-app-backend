@@ -29,7 +29,7 @@ func main() {
 	futureDateStr := futureDate.Format("2006-01-02 15:04:05")
 
 	fmt.Println("--- Force Sync: All Trips to Future ---")
-	
+
 	// Update all scheduled_trips that have bookings to be in the future
 	res, err := conn.Exec(context.Background(), `
 		UPDATE scheduled_trips
@@ -39,7 +39,7 @@ func main() {
 			FROM bus_bookings bb
 		)
 	`, futureDate)
-	
+
 	if err != nil {
 		log.Fatalf("Update failed: %v", err)
 	}

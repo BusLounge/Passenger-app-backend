@@ -12,15 +12,15 @@ import (
 
 func main() {
 	connUrl := "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres"
-	
+
 	config, err := pgx.ParseConfig(connUrl)
 	if err != nil {
 		log.Fatalf("Parse config failed: %v", err)
 	}
-	
+
 	// Enable simple protocol for Supabase pooler
 	config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-	
+
 	conn, err := pgx.ConnectConfig(context.Background(), config)
 	if err != nil {
 		log.Fatalf("Unable to connect to database: %v", err)

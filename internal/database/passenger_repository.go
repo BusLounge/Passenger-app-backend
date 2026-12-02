@@ -109,14 +109,14 @@ func (r *PassengerRepository) GetUserEmailAndGender(userID uuid.UUID) (*string, 
 		"SELECT email, gender FROM users WHERE id = $1",
 		userID,
 	).Scan(&email, &gender)
-	
+
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil, nil
 		}
 		return nil, nil, fmt.Errorf("failed to get user email and gender: %w", err)
 	}
-	
+
 	var emailPtr, genderPtr *string
 	if email.Valid && email.String != "" {
 		emailPtr = &email.String
@@ -124,7 +124,7 @@ func (r *PassengerRepository) GetUserEmailAndGender(userID uuid.UUID) (*string, 
 	if gender.Valid && gender.String != "" {
 		genderPtr = &gender.String
 	}
-	
+
 	return emailPtr, genderPtr, nil
 }
 

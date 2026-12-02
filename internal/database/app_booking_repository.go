@@ -355,11 +355,11 @@ func (r *AppBookingRepository) GetBookingByReference(reference string) (*models.
 	cleanRef := strings.TrimSpace(reference)
 	if strings.HasPrefix(cleanRef, "{") {
 		var qrPayload struct {
-			Type             string   `json:"type"`
-			BookingReference string   `json:"booking_reference"`
-			MasterRef        string   `json:"master_reference"`
-			MasterID         string   `json:"master_booking_id"`
-			Ref              string   `json:"ref"`
+			Type             string `json:"type"`
+			BookingReference string `json:"booking_reference"`
+			MasterRef        string `json:"master_reference"`
+			MasterID         string `json:"master_booking_id"`
+			Ref              string `json:"ref"`
 		}
 		if err := json.Unmarshal([]byte(cleanRef), &qrPayload); err == nil {
 			if qrPayload.MasterRef != "" {

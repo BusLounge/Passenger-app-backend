@@ -161,7 +161,7 @@ func (d *DialogURLGateway) SendBulkSMS(phones []string, message string) (int64, 
 		if err != nil {
 			continue
 		}
-		
+
 		body, _ := io.ReadAll(resp.Body)
 		if strings.TrimSpace(string(body)) == "1" {
 			lastTxID = time.Now().Unix()

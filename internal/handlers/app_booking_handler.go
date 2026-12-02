@@ -152,14 +152,14 @@ func (h *AppBookingHandler) CreateBooking(c *gin.Context) {
 	// Build master booking
 	// Default to collect_on_bus since there's no online payment integration yet
 	booking := &models.MasterBooking{
-		UserID:         userCtx.UserID.String(),
-		BookingType:    models.BookingTypeBusOnly,
-		Subtotal:       totalFare,
-		TotalAmount:    totalFare,
-		PaymentStatus:  models.MasterPaymentCollectOnBus,
-		BookingStatus:  models.MasterBookingConfirmed,
-		PassengerName:  req.PassengerName,
-		PassengerPhone: req.PassengerPhone,
+		UserID:           userCtx.UserID.String(),
+		BookingType:      models.BookingTypeBusOnly,
+		Subtotal:         totalFare,
+		TotalAmount:      totalFare,
+		PaymentStatus:    models.MasterPaymentCollectOnBus,
+		BookingStatus:    models.MasterBookingConfirmed,
+		PassengerName:    req.PassengerName,
+		PassengerPhone:   req.PassengerPhone,
 		PassengerEmail:   req.PassengerEmail,
 		BookingSource:    models.BookingSourceApp,
 		DeviceInfo:       req.DeviceInfo,
@@ -345,7 +345,6 @@ func (h *AppBookingHandler) GetExpiredOrCancelledBookings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"bookings": bookings})
 }
 
-
 // GetBookingByID retrieves a specific booking
 // @Summary Get booking by ID
 // @Description Get booking details by ID
@@ -488,7 +487,7 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get wallet for deduction"})
 				return
 			}
-			
+
 			var balance float64
 			var foundBalance bool
 			if wMap, ok := wallet["wallet"].(map[string]interface{}); ok {
@@ -508,10 +507,10 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "Insufficient wallet balance"})
 				return
 			}
-			
+
 			reqAmt := booking.TotalAmount
 			// Deduct the amount
-			// Wait, we need a method to deduct balance in wallet repo. 
+			// Wait, we need a method to deduct balance in wallet repo.
 			// If not available, we can mock it or use an inline query for completion.
 			// The wallet repo has `DeductBalance(userID, amount, reference)`. Let's assume the walletService has it.
 			// Actually we write a direct query for now or update service since we wrote WalletService.
@@ -521,9 +520,9 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to deduct wallet balance"})
 				return
 			}
-			
+
 			// Send Low Balance Notification if below 500 LKR
-			if balance - reqAmt < 500 && h.smsGateway != nil {
+			if balance-reqAmt < 500 && h.smsGateway != nil {
 				h.logger.Info("Sending low balance SMS notification")
 				msg := "Your SmartTransit wallet balance is low. Please recharge to continue using E-Wallet seamlessly."
 				// You usually need the phone number, let's use the booking PassengerPhone
@@ -698,8 +697,8 @@ func (h *AppBookingHandler) CancelTransportBooking(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":       "Transport booking cancelled successfully",
-		"transport_id":  transportID,
+		"message":      "Transport booking cancelled successfully",
+		"transport_id": transportID,
 	})
 }
 

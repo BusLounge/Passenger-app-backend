@@ -8,11 +8,11 @@ import (
 type TransportBookingStatus string
 
 const (
-	TransportBookingPending   TransportBookingStatus = "pending"
-	TransportBookingConfirmed TransportBookingStatus = "confirmed"
+	TransportBookingPending    TransportBookingStatus = "pending"
+	TransportBookingConfirmed  TransportBookingStatus = "confirmed"
 	TransportBookingInProgress TransportBookingStatus = "in_progress"
-	TransportBookingCompleted TransportBookingStatus = "completed"
-	TransportBookingCancelled TransportBookingStatus = "cancelled"
+	TransportBookingCompleted  TransportBookingStatus = "completed"
+	TransportBookingCancelled  TransportBookingStatus = "cancelled"
 )
 
 // TransportPaymentStatus represents the payment status of a transport booking

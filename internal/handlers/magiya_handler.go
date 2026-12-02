@@ -58,7 +58,7 @@ func (h *MagiyaHandler) GetStations(c *gin.Context) {
 // @Router /api/v1/magiya/schedules [get]
 func (h *MagiyaHandler) GetSchedules(c *gin.Context) {
 	rawQuery := c.Request.URL.RawQuery
-	
+
 	schedulesJSON, err := h.service.GetSchedules(rawQuery)
 	if err != nil {
 		if errors.Is(err, services.ErrMagiyaUnavailable) {
@@ -90,7 +90,7 @@ func (h *MagiyaHandler) GetSchedules(c *gin.Context) {
 // @Router /api/v1/magiya/seat-map [get]
 func (h *MagiyaHandler) GetSeatLayout(c *gin.Context) {
 	rawQuery := c.Request.URL.RawQuery
-	
+
 	seatMapJSON, err := h.service.GetSeatLayout(rawQuery)
 	if err != nil {
 		h.logger.WithError(err).Error("Failed to fetch Magiya seat-map proxy")

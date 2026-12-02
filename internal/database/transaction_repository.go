@@ -30,19 +30,19 @@ func (r *transactionRepository) CreateTransaction(tx *sqlx.Tx, txn *models.Trans
 	`
 	var err error
 	if tx != nil {
-		err = tx.QueryRowx(query, 
-			txn.UserID, txn.ReferenceType, txn.ReferenceID, txn.PaymentSource, 
-			txn.ProviderReference, txn.Subtotal, txn.TaxAmount, txn.TotalAmount, 
+		err = tx.QueryRowx(query,
+			txn.UserID, txn.ReferenceType, txn.ReferenceID, txn.PaymentSource,
+			txn.ProviderReference, txn.Subtotal, txn.TaxAmount, txn.TotalAmount,
 			txn.PriceBreakdown, txn.Status,
 		).StructScan(txn)
 	} else {
-		err = r.db.QueryRowx(query, 
-			txn.UserID, txn.ReferenceType, txn.ReferenceID, txn.PaymentSource, 
-			txn.ProviderReference, txn.Subtotal, txn.TaxAmount, txn.TotalAmount, 
+		err = r.db.QueryRowx(query,
+			txn.UserID, txn.ReferenceType, txn.ReferenceID, txn.PaymentSource,
+			txn.ProviderReference, txn.Subtotal, txn.TaxAmount, txn.TotalAmount,
 			txn.PriceBreakdown, txn.Status,
 		).StructScan(txn)
 	}
-	
+
 	if err != nil {
 		return fmt.Errorf("failed to create global transaction: %w", err)
 	}

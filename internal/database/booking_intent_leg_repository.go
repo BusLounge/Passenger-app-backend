@@ -32,7 +32,7 @@ func (r *bookingIntentLegRepository) CreateBookingIntentLeg(leg *models.BookingI
 		)
 		RETURNING id, created_at
 	`
-	
+
 	stmt, err := r.db.PrepareNamed(query)
 	if err != nil {
 		return fmt.Errorf("failed to prepare create booking intent leg statement: %w", err)

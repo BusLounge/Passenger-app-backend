@@ -1,20 +1,20 @@
 package main
 
 import (
-"database/sql"
-"fmt"
-"log"
+	"database/sql"
+	"fmt"
+	"log"
 
-_ "github.com/lib/pq"
+	_ "github.com/lib/pq"
 )
 
 func main() {
-db, err := sql.Open("postgres", "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres")
-if err != nil {
-log.Fatal(err)
-}
+	db, err := sql.Open("postgres", "postgresql://postgres.pttatcukzpceljcrwehk:KQ95tJUYdFX251VR@aws-1-us-east-1.pooler.supabase.com:6543/postgres")
+	if err != nil {
+		log.Fatal(err)
+	}
 
-query := `
+	query := `
 SELECT
     tc.table_name, 
     kcu.column_name, 
@@ -30,16 +30,16 @@ FROM
       AND ccu.table_schema = tc.table_schema
 WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name='lounge_booking_pre_orders';
 `
-rows, err := db.Query(query)
-if err != nil {
-log.Fatal(err)
-}
-defer rows.Close()
-for rows.Next() {
-var t, c, ft, fc string
-if err := rows.Scan(&t, &c, &ft, &fc); err != nil {
-log.Fatal(err)
-}
-fmt.Printf("%s.%s -> %s.%s\n", t, c, ft, fc)
-}
+	rows, err := db.Query(query)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t, c, ft, fc string
+		if err := rows.Scan(&t, &c, &ft, &fc); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("%s.%s -> %s.%s\n", t, c, ft, fc)
+	}
 }

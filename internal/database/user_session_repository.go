@@ -66,10 +66,10 @@ func (r *UserSessionRepository) CreateOrUpdateSession(
 		nullString(osVersion),
 		nullString(fcmToken),
 		nullString(ipAddress),
-		now,    // last_activity_at
-		true,   // is_active
-		now,    // created_at
-		now,    // updated_at
+		now,  // last_activity_at
+		true, // is_active
+		now,  // created_at
+		now,  // updated_at
 	).Scan(
 		&session.ID,
 		&session.UserID,

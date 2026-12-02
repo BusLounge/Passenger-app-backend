@@ -23,7 +23,7 @@ type WalletTransaction struct {
 	Amount           float64    `json:"amount" db:"amount"`
 	BalanceBefore    float64    `json:"balance_before" db:"balance_before"`
 	BalanceAfter     float64    `json:"balance_after" db:"balance_after"`
-	TransactionType  string     `json:"transaction_type" db:"transaction_type"`     // credit, debit
+	TransactionType  string     `json:"transaction_type" db:"transaction_type"`       // credit, debit
 	ReferenceType    *string    `json:"reference_type,omitempty" db:"reference_type"` // e.g., TOPUP, BOOKING
 	ReferenceID      *uuid.UUID `json:"reference_id,omitempty" db:"reference_id"`
 	GatewayReference *string    `json:"gateway_reference,omitempty" db:"gateway_reference"`

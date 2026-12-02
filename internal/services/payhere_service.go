@@ -11,17 +11,17 @@ import (
 
 // PayHereWebhookPayload represents the form data payload received from PayHere IPN
 type PayHereWebhookPayload struct {
-	MerchantID     string  `form:"merchant_id"`
-	OrderID        string  `form:"order_id"`
-	PaymentID      string  `form:"payment_id"`
-	PayHereAmount  float64 `form:"payhere_amount"`
-	PayHereCurrency string `form:"payhere_currency"`
-	StatusCode     int     `form:"status_code"`
-	Md5Sig         string  `form:"md5sig"`
-	Custom1        string  `form:"custom_1"`
-	Custom2        string  `form:"custom_2"`
-	StatusMessage  string  `form:"status_message"`
-	Method         string  `form:"method"`
+	MerchantID      string  `form:"merchant_id"`
+	OrderID         string  `form:"order_id"`
+	PaymentID       string  `form:"payment_id"`
+	PayHereAmount   float64 `form:"payhere_amount"`
+	PayHereCurrency string  `form:"payhere_currency"`
+	StatusCode      int     `form:"status_code"`
+	Md5Sig          string  `form:"md5sig"`
+	Custom1         string  `form:"custom_1"`
+	Custom2         string  `form:"custom_2"`
+	StatusMessage   string  `form:"status_message"`
+	Method          string  `form:"method"`
 }
 
 type PayHereService struct {
@@ -38,7 +38,7 @@ func NewPayHereService(merchantID, merchantSecret string, logger *logrus.Logger)
 	if merchantSecret == "" {
 		merchantSecret = "MjM2MzMzNjQzODMwMjI2MDgwMDIyMTE3OTEwNDA1NTU1ODkzMTg5"
 	}
-	
+
 	return &PayHereService{
 		merchantID:     merchantID,
 		merchantSecret: merchantSecret,
@@ -65,6 +65,7 @@ func (s *PayHereService) GenerateClientHash(orderID string, amount float64, curr
 func (s *PayHereService) GetMerchantID() string {
 	return s.merchantID
 }
+
 // GenerateHash generates the PayHere md5 verification hash for WEBHOOK verification
 // Formula: UPPERCASE(MD5(merchant_id + order_id + payhere_amount + payhere_currency + status_code + UPPERCASE(MD5(merchant_secret))))
 func (s *PayHereService) GenerateHash(orderID string, amount float64, currency string, statusCode int) string {
@@ -98,6 +99,6 @@ func (s *PayHereService) VerifyWebhook(payload PayHereWebhookPayload) bool {
 		}).Warn("PayHere webhook signature mismatch!")
 		return false
 	}
-	
+
 	return true
 }

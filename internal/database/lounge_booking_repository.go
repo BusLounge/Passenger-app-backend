@@ -1327,11 +1327,11 @@ func (r *LoungeBookingRepository) GetOrdersByBookingID(bookingID uuid.UUID) ([]m
 			WHERE order_id = $1
 			ORDER BY created_at ASC
 		`
-	err = r.db.Select(&items, itemQuery, orders[i].ID)
-	if err != nil {
-		return nil, err
-	}
-	orders[i].Items = items
+		err = r.db.Select(&items, itemQuery, orders[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		orders[i].Items = items
 	}
 
 	return orders, nil
@@ -1477,7 +1477,7 @@ func (r *LoungeBookingRepository) GetLoungeRecommendationStats(loungeIDs []uuid.
 		WHERE lounge_id = ANY($1)
 		GROUP BY lounge_id
 	`
-	
+
 	rows, err := r.db.Queryx(query, pq.Array(loungeIDs))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get lounge recommendation stats: %w", err)
@@ -1492,13 +1492,13 @@ func (r *LoungeBookingRepository) GetLoungeRecommendationStats(loungeIDs []uuid.
 		if err := rows.Scan(&loungeID, &monthlyBookings, &currentActiveGuests); err != nil {
 			return nil, fmt.Errorf("failed to scan stats row: %w", err)
 		}
-		
+
 		stats[loungeID] = models.LoungeRecommendationStats{
 			MonthlyBookings:     monthlyBookings,
 			CurrentActiveGuests: currentActiveGuests,
 		}
 	}
-	
+
 	// Ensure all requested lounges have an entry (default 0)
 	for _, id := range loungeIDs {
 		if _, exists := stats[id]; !exists {

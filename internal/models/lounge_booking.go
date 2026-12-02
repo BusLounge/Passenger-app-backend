@@ -276,7 +276,6 @@ type LoungeBooking struct {
 	LoungePhone   sql.NullString `db:"lounge_phone" json:"lounge_phone,omitempty"`
 	PricePerGuest string         `db:"price_per_guest" json:"price_per_guest"`
 
-
 	// Timestamps
 	CancelledAt        sql.NullTime   `db:"cancelled_at" json:"cancelled_at,omitempty"`
 	CancellationReason sql.NullString `db:"cancellation_reason" json:"cancellation_reason,omitempty"`
@@ -284,8 +283,8 @@ type LoungeBooking struct {
 	UpdatedAt          time.Time      `db:"updated_at" json:"updated_at"`
 
 	// Populated via JOINs (not in DB table itself)
-	Guests    []LoungeBookingGuest    `db:"-" json:"guests,omitempty"`
-	PreOrders []LoungeBookingPreOrder `db:"-" json:"pre_orders,omitempty"`
+	Guests          []LoungeBookingGuest    `db:"-" json:"guests,omitempty"`
+	PreOrders       []LoungeBookingPreOrder `db:"-" json:"pre_orders,omitempty"`
 	RelatedBookings []LoungeBooking         `db:"-" json:"related_bookings,omitempty"`
 	LoungeBookings  []LoungeBooking         `db:"-" json:"lounge_bookings,omitempty"`
 	AllLounges      []LoungeBooking         `db:"-" json:"all_lounges,omitempty"`
@@ -485,10 +484,10 @@ func (r *LoungeProductReview) MarshalJSON() ([]byte, error) {
 
 // CreateLoungeBookingRequest is the request to create a lounge booking
 type CreateLoungeBookingRequest struct {
-	LoungeID     string  `json:"lounge_id" binding:"required"`
+	LoungeID        string  `json:"lounge_id" binding:"required"`
 	BusBookingID    *string `json:"bus_booking_id,omitempty"`        // For pre_trip/post_trip
 	MasterBookingID *string `json:"master_booking_id,omitempty"`     // Parent master booking ID
-	BookingType  string  `json:"booking_type" binding:"required"` // pre_trip, post_trip, standalone
+	BookingType     string  `json:"booking_type" binding:"required"` // pre_trip, post_trip, standalone
 
 	// Timing
 	ScheduledArrival   string  `json:"scheduled_arrival" binding:"required"` // ISO 8601
@@ -513,8 +512,6 @@ type CreateLoungeBookingRequest struct {
 
 	// Special Requests
 	SpecialRequests *string `json:"special_requests,omitempty"`
-
-
 }
 
 // GuestRequest represents a guest to add to a booking
@@ -586,9 +583,9 @@ type OrderItemRequest struct {
 
 // LoungeBookingResponse is the response after creating a booking
 type LoungeBookingResponse struct {
-	Booking   *LoungeBooking          `json:"booking"`
-	Guests    []LoungeBookingGuest    `json:"guests,omitempty"`
-	PreOrders []LoungeBookingPreOrder `json:"pre_orders,omitempty"`
+	Booking         *LoungeBooking          `json:"booking"`
+	Guests          []LoungeBookingGuest    `json:"guests,omitempty"`
+	PreOrders       []LoungeBookingPreOrder `json:"pre_orders,omitempty"`
 	RelatedBookings []LoungeBooking         `db:"-" json:"related_bookings,omitempty"`
 	LoungeBookings  []LoungeBooking         `db:"-" json:"lounge_bookings,omitempty"`
 	AllLounges      []LoungeBooking         `db:"-" json:"all_lounges,omitempty"`

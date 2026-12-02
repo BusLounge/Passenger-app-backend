@@ -42,11 +42,11 @@ type Config struct {
 
 // PaymentConfig holds PAYable IPG configuration
 type PaymentConfig struct {
-	Environment   string // "sandbox" or "production"
-	MerchantKey   string // PAYable merchant key
-	MerchantToken string // PAYable merchant token (SECRET - never expose to client)
-	LogoURL       string // Merchant logo URL for payment page
-	ReturnURL     string // URL to redirect after payment (app deep link)
+	Environment           string // "sandbox" or "production"
+	MerchantKey           string // PAYable merchant key
+	MerchantToken         string // PAYable merchant token (SECRET - never expose to client)
+	LogoURL               string // Merchant logo URL for payment page
+	ReturnURL             string // URL to redirect after payment (app deep link)
 	WebhookURL            string // Server webhook URL for payment notifications
 	PayHereMerchantID     string // PayHere Sandbox/Live Merchant ID
 	PayHereMerchantSecret string // PayHere Sandbox/Live Merchant Secret
@@ -180,11 +180,11 @@ func Load() (*Config, error) {
 			EnableAuditLog:   getEnvAsBool("ENABLE_AUDIT_LOGGING", true),
 		},
 		Payment: PaymentConfig{
-			Environment:   getEnv("PAYABLE_ENVIRONMENT", "sandbox"),
-			MerchantKey:   getEnv("PAYABLE_MERCHANT_KEY", ""),
-			MerchantToken: getEnv("PAYABLE_MERCHANT_TOKEN", ""),
-			LogoURL:       getEnv("PAYABLE_LOGO_URL", ""),
-			ReturnURL:     getEnv("PAYABLE_RETURN_URL", ""),
+			Environment:           getEnv("PAYABLE_ENVIRONMENT", "sandbox"),
+			MerchantKey:           getEnv("PAYABLE_MERCHANT_KEY", ""),
+			MerchantToken:         getEnv("PAYABLE_MERCHANT_TOKEN", ""),
+			LogoURL:               getEnv("PAYABLE_LOGO_URL", ""),
+			ReturnURL:             getEnv("PAYABLE_RETURN_URL", ""),
 			WebhookURL:            getEnv("PAYABLE_WEBHOOK_URL", ""),
 			PayHereMerchantID:     getEnv("PAYHERE_MERCHANT_ID", ""),
 			PayHereMerchantSecret: getEnv("PAYHERE_MERCHANT_SECRET", ""),

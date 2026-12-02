@@ -1,9 +1,7 @@
 package main
 
 import (
-	
 	"fmt"
-	
 
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
@@ -35,12 +33,12 @@ func main() {
 			fmt.Println("GetIntentByID err:", err)
 			continue
 		}
-		
+
 		fmt.Printf("Intent ID: %s, Type: %s\n", intent.ID, intent.IntentType)
-		
+
 		bus := intent.GetBusIntent()
 		fmt.Printf("  Has Bus Intent: %v\n", bus != nil)
-		
+
 		pre := intent.GetPreTripLoungeIntent()
 		fmt.Printf("  Has Pre Lounge: %v\n", pre != nil)
 

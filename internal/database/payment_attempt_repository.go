@@ -35,7 +35,7 @@ func (r *paymentAttemptRepository) CreatePaymentAttempt(attempt *models.PaymentA
 		)
 		RETURNING id, initiated_at
 	`
-	
+
 	stmt, err := r.db.PrepareNamed(query)
 	if err != nil {
 		return fmt.Errorf("failed to prepare create payment attempt statement: %w", err)

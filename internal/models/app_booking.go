@@ -115,10 +115,10 @@ type MasterBooking struct {
 	BookingIntentID  string      `json:"booking_intent_id" db:"booking_intent_id"`
 
 	// Totals
-	Subtotal             float64 `json:"subtotal" db:"subtotal"`
-	DiscountAmount       float64 `json:"discount_amount" db:"discount_amount"`
-	TaxAmount            float64 `json:"tax_amount" db:"tax_amount"`
-	TotalAmount          float64 `json:"total_amount" db:"total_amount"`
+	Subtotal       float64 `json:"subtotal" db:"subtotal"`
+	DiscountAmount float64 `json:"discount_amount" db:"discount_amount"`
+	TaxAmount      float64 `json:"tax_amount" db:"tax_amount"`
+	TotalAmount    float64 `json:"total_amount" db:"total_amount"`
 
 	// Promo
 	PromoCode          *string `json:"promo_code,omitempty" db:"promo_code"`

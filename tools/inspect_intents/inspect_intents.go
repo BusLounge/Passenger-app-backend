@@ -4,7 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
-	
+
 	_ "github.com/lib/pq"
 )
 
@@ -14,7 +14,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer db.Close()
-	
+
 	query := "SELECT id, created_at, leg_intent::text FROM booking_intent_legs WHERE leg_type='lounge_pre_outbound' OR leg_type='lounge_post_outbound' OR leg_type='transit_lounge' ORDER BY created_at DESC LIMIT 5;"
 	rows, err := db.Query(query)
 	if err != nil {

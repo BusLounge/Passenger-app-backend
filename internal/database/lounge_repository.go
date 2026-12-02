@@ -423,10 +423,6 @@ func (r *LoungeRepository) GetLoungesByRouteNearLocation(
 	return lounges, nil
 }
 
-
-
-
-
 // GetLoungesNearStop retrieves lounges where passenger's stop is within N stops of the lounge's location
 // The lounge is located between stop_before_id and stop_after_id on the route
 // We check if the passenger's stop_order is within 'maxStopDistance' of either lounge stop
@@ -663,4 +659,3 @@ func (r *LoungeRepository) GetLoungeTransportBufferMins() (int, error) {
 	}
 	return bufferMins, nil
 }
-

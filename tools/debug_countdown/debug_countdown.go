@@ -23,7 +23,7 @@ func main() {
 	futureDateStr := futureDate.Format("2006-01-02 15:04:05")
 
 	fmt.Println("--- Advanced Diagnostic: Upcoming Bookings ---")
-	
+
 	// 1. Check all bookings for the logged in user or most recent bookings
 	fmt.Println("\nRecent Bookings:")
 	rows, _ := conn.Query(context.Background(), `
@@ -44,13 +44,13 @@ func main() {
 		if dTime != nil {
 			dTimeStr = dTime.Format("2006-01-02 15:04:05")
 		}
-		fmt.Printf("ID: %s | Ref: %s | Status: %s | Payment: %s | Departure: %s | Route: %s\n", 
+		fmt.Printf("ID: %s | Ref: %s | Status: %s | Payment: %s | Departure: %s | Route: %s\n",
 			id, ref, bStatus, pStatus, dTimeStr, rName)
 	}
 
 	// 2. Force update all 'confirmed' bookings to be in the future
 	fmt.Printf("\nForcing all 'confirmed' bookings to departure date: %s\n", futureDateStr)
-	
+
 	// Update scheduled_trips first (the source of truth)
 	res1, err := conn.Exec(context.Background(), `
 		UPDATE scheduled_trips

@@ -1,4 +1,4 @@
- package database
+package database
 
 import (
 	"database/sql"
@@ -268,14 +268,14 @@ func (r *walletRepository) DeductBalance(userID uuid.UUID, amount float64, refer
 
 	refUUID, _ := uuid.Parse(reference)
 	globalTx := &models.Transaction{
-		UserID:            userID,
-		ReferenceType:     "booking",
-		PaymentSource:     "wallet",
-		Subtotal:          amount,
-		TaxAmount:         0,
-		TotalAmount:       amount,
-		PriceBreakdown:    models.TransactionPriceBreakdown{"payment_amount": amount},
-		Status:            "success",
+		UserID:         userID,
+		ReferenceType:  "booking",
+		PaymentSource:  "wallet",
+		Subtotal:       amount,
+		TaxAmount:      0,
+		TotalAmount:    amount,
+		PriceBreakdown: models.TransactionPriceBreakdown{"payment_amount": amount},
+		Status:         "success",
 	}
 	if refUUID != uuid.Nil {
 		globalTx.ReferenceID = &refUUID
@@ -283,7 +283,7 @@ func (r *walletRepository) DeductBalance(userID uuid.UUID, amount float64, refer
 		// Just in case it's a string reference that doesn't parse to UUID, store it in provider_reference instead
 		globalTx.ProviderReference = &reference
 	}
-	
+
 	err = r.transactionRepo.CreateTransaction(tx, globalTx)
 	if err != nil {
 		return fmt.Errorf("failed to create global transaction: %w", err)

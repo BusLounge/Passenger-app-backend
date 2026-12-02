@@ -302,7 +302,7 @@ func (r *BookingIntentRepository) UpdateIntentConfirmationFailed(intentID uuid.U
 // GetPaymentPendingTimedOutIntents returns payment_pending intents that have timed out
 func (r *BookingIntentRepository) GetPaymentPendingTimedOutIntents(timeout time.Duration, limit int) ([]*models.BookingIntent, error) {
 	cutoff := time.Now().Add(-timeout)
-	
+
 	// Complex join: Find intents pending, where their latest payment attempt initiated_at < cutoff
 	query := `
 		SELECT b.id FROM booking_intents b
@@ -504,55 +504,61 @@ func (r *BookingIntentRepository) GetDB() *sqlx.DB {
 
 // GetExpiredHeldIntents
 func (r *BookingIntentRepository) GetExpiredHeldIntents(limit int) ([]*models.BookingIntent, error) {
-var ids []uuid.UUID
-query := "SELECT id FROM booking_intents WHERE status = 'held' AND expires_at < NOW() LIMIT $1"
-err := r.db.Select(&ids, query, limit)
-if err != nil { return nil, err }
+	var ids []uuid.UUID
+	query := "SELECT id FROM booking_intents WHERE status = 'held' AND expires_at < NOW() LIMIT $1"
+	err := r.db.Select(&ids, query, limit)
+	if err != nil {
+		return nil, err
+	}
 
-intents := make([]*models.BookingIntent, 0, len(ids))
-for _, id := range ids {
-intent, err := r.GetIntentByID(id)
-if err == nil && intent != nil {
-intents = append(intents, intent)
-}
-}
-return intents, nil
+	intents := make([]*models.BookingIntent, 0, len(ids))
+	for _, id := range ids {
+		intent, err := r.GetIntentByID(id)
+		if err == nil && intent != nil {
+			intents = append(intents, intent)
+		}
+	}
+	return intents, nil
 }
 
 // ReleaseOrphanSeatHolds
 func (r *BookingIntentRepository) ReleaseOrphanSeatHolds() (int, error) {
-query := "UPDATE trip_seats SET held_by_intent_id = NULL, held_until = NULL, updated_at = NOW() WHERE held_by_intent_id IS NOT NULL AND held_by_intent_id NOT IN (SELECT id FROM booking_intents WHERE status = 'held')"
-result, err := r.db.Exec(query)
-if err != nil { return 0, err }
-affected, _ := result.RowsAffected()
-return int(affected), nil
+	query := "UPDATE trip_seats SET held_by_intent_id = NULL, held_until = NULL, updated_at = NOW() WHERE held_by_intent_id IS NOT NULL AND held_by_intent_id NOT IN (SELECT id FROM booking_intents WHERE status = 'held')"
+	result, err := r.db.Exec(query)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := result.RowsAffected()
+	return int(affected), nil
 }
 
 // ReleaseExpiredSeatHolds
 func (r *BookingIntentRepository) ReleaseExpiredSeatHolds() (int, error) {
-query := "UPDATE trip_seats SET held_by_intent_id = NULL, held_until = NULL, updated_at = NOW() WHERE held_until IS NOT NULL AND held_until < NOW()"
-result, err := r.db.Exec(query)
-if err != nil { return 0, err }
-affected, _ := result.RowsAffected()
-return int(affected), nil
+	query := "UPDATE trip_seats SET held_by_intent_id = NULL, held_until = NULL, updated_at = NOW() WHERE held_until IS NOT NULL AND held_until < NOW()"
+	result, err := r.db.Exec(query)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := result.RowsAffected()
+	return int(affected), nil
 }
 
-// GetLoungeCapacityAvailable 
+// GetLoungeCapacityAvailable
 func (r *BookingIntentRepository) GetLoungeCapacityAvailable(loungeID uuid.UUID, date time.Time, start, end string) (int, error) {
-// Dummy implementation for now to pass build, capacity holds etc are advanced tasks
-return 999, nil
+	// Dummy implementation for now to pass build, capacity holds etc are advanced tasks
+	return 999, nil
 }
 
 // UpdateIntentPaymentUID
 func (r *BookingIntentRepository) UpdateIntentPaymentUID(intentID uuid.UUID, uid, statusIndicator string) error {
-    query := "INSERT INTO payment_attempts (id, booking_intent_id, payment_uid, status_indicator, initiated_at) VALUES ($1, $2, $3, $4, NOW())"
-    _, err := r.db.Exec(query, uuid.New(), intentID, uid, statusIndicator)
-    return err
+	query := "INSERT INTO payment_attempts (id, booking_intent_id, payment_uid, status_indicator, initiated_at) VALUES ($1, $2, $3, $4, NOW())"
+	_, err := r.db.Exec(query, uuid.New(), intentID, uid, statusIndicator)
+	return err
 }
 
 // UpdateIntentPaymentSuccess
 func (r *BookingIntentRepository) UpdateIntentPaymentSuccess(intentID uuid.UUID) error {
-query := "UPDATE booking_intents SET status = 'confirming', updated_at = NOW() WHERE id = $1"
-_, err := r.db.Exec(query, intentID)
-return err
+	query := "UPDATE booking_intents SET status = 'confirming', updated_at = NOW() WHERE id = $1"
+	_, err := r.db.Exec(query, intentID)
+	return err
 }
