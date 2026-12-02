@@ -2004,8 +2004,10 @@ func (h *LoungeBookingHandler) PayLoungeOrder(c *gin.Context) {
 				return
 			}
 
-			// Deduct balance
-			err = h.walletService.DeductBalance(userCtx.UserID, orderTotal, orderIDStr, "Lounge Order Payment: "+order.OrderNumber)
+			// Deduct balance (nothing to deduct for a free order)
+			if orderTotal != 0 {
+				err = h.walletService.DeductBalance(userCtx.UserID, orderTotal, orderIDStr, "Lounge Order Payment: "+order.OrderNumber)
+			}
 			if err != nil {
 				if strings.Contains(err.Error(), "insufficient") {
 					c.JSON(http.StatusBadRequest, ErrorResponse{

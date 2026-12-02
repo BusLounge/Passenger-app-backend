@@ -948,16 +948,18 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		if s.walletService == nil {
 			return nil, fmt.Errorf("wallet service not configured")
 		}
-		// Deduct balance
-		err := s.walletService.DeductBalance(
-			userID,
-			intent.TotalAmount,
-			intent.ID.String(),
-			fmt.Sprintf("Booking Payment: %s", intent.ID.String()[:8]),
-		)
-		if err != nil {
-			s.logger.WithError(err).Warn("Failed to deduct wallet balance during confirm")
-			return nil, fmt.Errorf("wallet payment failed: %w", err)
+		// Deduct balance (nothing to deduct when discounts bring the total to zero)
+		if intent.TotalAmount != 0 {
+			err := s.walletService.DeductBalance(
+				userID,
+				intent.TotalAmount,
+				intent.ID.String(),
+				fmt.Sprintf("Booking Payment: %s", intent.ID.String()[:8]),
+			)
+			if err != nil {
+				s.logger.WithError(err).Warn("Failed to deduct wallet balance during confirm")
+				return nil, fmt.Errorf("wallet payment failed: %w", err)
+			}
 		}
 
 		// Map payment status for internal wallet

@@ -3,6 +3,7 @@ package services
 import (
 	"errors"
 	"io"
+	"math"
 	"testing"
 
 	"github.com/google/uuid"
@@ -72,6 +73,16 @@ func TestWalletDeductBalance_InsufficientBalanceDoesNotDeduct(t *testing.T) {
 	err := newTestWallet(repo).DeductBalance(uuid.New(), 100, "ref", "")
 	assert.ErrorContains(t, err, "insufficient wallet balance")
 	assert.Empty(t, repo.deducted)
+}
+
+func TestWalletDeductBalance_RejectsNonPositiveAmounts(t *testing.T) {
+	// Deducting a negative amount would credit the wallet.
+	for _, amount := range []float64{0, -0.01, -1000, math.Inf(-1), math.NaN()} {
+		repo := &fakeWalletRepo{balance: 100}
+		err := newTestWallet(repo).DeductBalance(uuid.New(), amount, "ref", "")
+		assert.ErrorContains(t, err, "must be greater than zero", "amount %v", amount)
+		assert.Empty(t, repo.deducted, "amount %v", amount)
+	}
 }
 
 func TestWalletDeductBalance_ExactBalance(t *testing.T) {

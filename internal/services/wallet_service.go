@@ -94,6 +94,11 @@ func (s *WalletService) ConfirmTopUp(userID uuid.UUID, amount float64, gatewayRe
 
 // DeductBalance deducts an amount from the user's wallet
 func (s *WalletService) DeductBalance(userID uuid.UUID, amount float64, reference string, description string) error {
+	// A negative amount would credit the wallet. Written as !(> 0) so NaN is rejected too.
+	if !(amount > 0) {
+		return fmt.Errorf("deduction amount must be greater than zero")
+	}
+
 	wallet, err := s.walletRepo.GetWalletByUserID(userID)
 	if err != nil {
 		return fmt.Errorf("failed to get wallet: %w", err)

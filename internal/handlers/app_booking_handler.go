@@ -515,10 +515,12 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 			// The wallet repo has `DeductBalance(userID, amount, reference)`. Let's assume the walletService has it.
 			// Actually we write a direct query for now or update service since we wrote WalletService.
 			// I'll update WalletService in the next step to include DeductBalance if missing.
-			err = h.walletService.DeductBalance(userCtx.UserID, reqAmt, bookingID, "Booking Payment: "+booking.BookingReference)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to deduct wallet balance"})
-				return
+			if reqAmt != 0 {
+				err = h.walletService.DeductBalance(userCtx.UserID, reqAmt, bookingID, "Booking Payment: "+booking.BookingReference)
+				if err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to deduct wallet balance"})
+					return
+				}
 			}
 
 			// Send Low Balance Notification if below 500 LKR
