@@ -20,6 +20,7 @@ Welcome to the SmartTransit Backend documentation. This folder contains comprehe
 - **[DEVELOPMENT.md](DEVELOPMENT.md)** - Setup, coding standards, testing, debugging
 - **[DATABASE.md](DATABASE.md)** - Database schema, setup, and management
 - **[TESTING_AND_CI_PLAN.md](TESTING_AND_CI_PLAN.md)** - Test strategy, test case catalogue, and CI/CD rollout plan
+- **[PAYMENT_VERIFICATION_PLAN.md](PAYMENT_VERIFICATION_PLAN.md)** - Payment problems found, proposed changes, and tests
 
 ### API Documentation
 - **[API_GUIDE.md](API_GUIDE.md)** - Complete API reference with examples
