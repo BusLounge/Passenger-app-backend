@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -46,6 +47,23 @@ func NewBookingOrchestratorHandler(
 	}
 }
 
+// writeInvalidPreOrder answers 422 when err is a refused lounge pre-order
+// (another lounge's product, an inactive one, or an unknown one) and reports
+// whether it did.
+func writeInvalidPreOrder(c *gin.Context, err error) bool {
+	var preOrderErr *models.InvalidPreOrderError
+	if !errors.As(err, &preOrderErr) {
+		return false
+	}
+	c.JSON(http.StatusUnprocessableEntity, gin.H{
+		"error":      preOrderErr.Message,
+		"code":       "INVALID_PRE_ORDER",
+		"reason":     preOrderErr.Reason,
+		"product_id": preOrderErr.ProductID,
+	})
+	return true
+}
+
 // ============================================================================
 // CREATE INTENT - POST /api/v1/booking/intent
 // ============================================================================
@@ -62,6 +80,7 @@ func NewBookingOrchestratorHandler(
 // @Failure 400 {object} map[string]interface{} "Validation error or seats unavailable"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 409 {object} models.PartialAvailabilityError "Partial availability"
+// @Failure 422 {object} map[string]interface{} "A lounge pre-order names a product the lounge doesn't sell (code INVALID_PRE_ORDER)"
 // @Router /booking/intent [post]
 func (h *BookingOrchestratorHandler) CreateIntent(c *gin.Context) {
 	// Get user context from middleware
@@ -91,6 +110,9 @@ func (h *BookingOrchestratorHandler) CreateIntent(c *gin.Context) {
 				"unavailable": partialErr.Unavailable,
 				"message":     partialErr.Message,
 			})
+			return
+		}
+		if writeInvalidPreOrder(c, err) {
 			return
 		}
 
@@ -347,7 +369,9 @@ type AddLoungeToIntentRequest struct {
 // AddLoungeToIntent adds pre-trip and/or post-trip lounge to an existing bus intent
 // This keeps the seat hold active and extends the expiration time
 // @Summary Add lounge to existing intent
-// @Description Adds lounge(s) to an existing bus-only intent, extending the hold timer
+// @Description Adds lounge(s) to an existing bus-only intent, extending the hold timer.
+// @Description Prices are calculated on the server, as in create-intent: the lounge's price for the pricing type times the guests, plus each pre-order at the product's price.
+// @Description Prices sent in the request (price_per_guest, base_price, pre_order_total, total_price, and pre-order unit_price/total_price) are ignored.
 // @Tags Booking Orchestration
 // @Accept json
 // @Produce json
@@ -358,6 +382,7 @@ type AddLoungeToIntentRequest struct {
 // @Failure 400 {object} map[string]interface{} "Invalid request or intent status"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 404 {object} map[string]interface{} "Intent not found"
+// @Failure 422 {object} map[string]interface{} "A lounge pre-order names a product the lounge doesn't sell (code INVALID_PRE_ORDER)"
 // @Router /booking/intent/{intent_id}/add-lounge [patch]
 func (h *BookingOrchestratorHandler) AddLoungeToIntent(c *gin.Context) {
 	// Get user context from middleware
@@ -393,6 +418,9 @@ func (h *BookingOrchestratorHandler) AddLoungeToIntent(c *gin.Context) {
 	// Add lounges to intent
 	response, err := h.orchestratorService.AddLoungeToIntent(intentID, userID, req.PreTripLounge, req.TransitLounge, req.PostTripLounge, req.ReturnPreTripLounge, req.ReturnPostTripLounge)
 	if err != nil {
+		if writeInvalidPreOrder(c, err) {
+			return
+		}
 		errMsg := err.Error()
 		if errMsg == "intent not found" {
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsg})
@@ -403,6 +431,13 @@ func (h *BookingOrchestratorHandler) AddLoungeToIntent(c *gin.Context) {
 			return
 		}
 		if strings.Contains(errMsg, "has expired") || strings.Contains(errMsg, "status") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
+			return
+		}
+		// Problems with the lounge sent (priced on the server, as in CreateIntent)
+		if errMsg == "lounge not found" || strings.Contains(errMsg, "temporarily closed") ||
+			strings.Contains(errMsg, "invalid lounge_id") || strings.Contains(errMsg, "invalid pricing type") ||
+			strings.Contains(errMsg, "is required") {
 			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 			return
 		}

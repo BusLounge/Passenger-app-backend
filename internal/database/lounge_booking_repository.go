@@ -317,11 +317,12 @@ func (r *LoungeBookingRepository) GetProductByID(productID uuid.UUID) (*models.L
 		SELECT 
 			p.id, p.lounge_id, p.category_id, p.name, p.description, 
 			p.product_type, p.price, p.discounted_price, p.image_url, p.thumbnail_url,
-			p.stock_status, p.stock_quantity, p.is_available, p.is_pre_orderable,
+			-- The three flags are nullable; default them as GetProductsByLoungeID does
+			p.stock_status, p.stock_quantity, COALESCE(p.is_available, TRUE), COALESCE(p.is_pre_orderable, FALSE),
 			p.available_from, p.available_until, p.available_days,
 			p.service_duration_minutes, p.is_vegetarian, p.is_vegan, p.is_halal,
 			p.allergens, p.calories, p.display_order, p.is_featured, p.tags,
-			p.average_rating, p.total_reviews, p.is_active,
+			p.average_rating, p.total_reviews, COALESCE(p.is_active, TRUE),
 			p.created_at, p.updated_at,
 			c.name as category_name
 		FROM lounge_products p

@@ -42,6 +42,7 @@ type BookingOrchestratorService struct {
 	appBookingRepo       *database.AppBookingRepository
 	loungeBookingRepo    *database.LoungeBookingRepository
 	loungeRepo           *database.LoungeRepository
+	loungePricing        loungePricingStore // lounge, lounge price and products, for pricing a lounge
 	busOwnerRouteRepo    *database.BusOwnerRouteRepository
 	transportBookingRepo *database.TransportBookingRepository
 	passengerRepo        *database.PassengerRepository
@@ -78,6 +79,7 @@ func NewBookingOrchestratorService(
 		appBookingRepo:       appBookingRepo,
 		loungeBookingRepo:    loungeBookingRepo,
 		loungeRepo:           loungeRepo,
+		loungePricing:        loungePricingRepos{lounges: loungeRepo, bookings: loungeBookingRepo},
 		busOwnerRouteRepo:    busOwnerRouteRepo,
 		transportBookingRepo: transportBookingRepo,
 		passengerRepo:        passengerRepo,
@@ -628,7 +630,7 @@ func (s *BookingOrchestratorService) processLoungeIntent(
 		return nil, 0, fmt.Errorf("invalid lounge_id for %s lounge", loungeType)
 	}
 
-	lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
+	lounge, err := s.loungePricing.GetLoungeByID(loungeID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get lounge: %w", err)
 	}
@@ -645,7 +647,7 @@ func (s *BookingOrchestratorService) processLoungeIntent(
 	}
 
 	// 3. Get lounge price based on pricing type
-	priceStr, err := s.loungeBookingRepo.GetLoungePrice(loungeID, req.PricingType)
+	priceStr, err := s.loungePricing.GetLoungePrice(loungeID, req.PricingType)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get lounge price: %w", err)
 	}
@@ -671,13 +673,17 @@ func (s *BookingOrchestratorService) processLoungeIntent(
 	var preOrderTotal float64
 	preOrders := make([]models.LoungeIntentPreOrder, 0)
 	for _, po := range req.PreOrders {
-		productID, err := uuid.Parse(po.ProductID)
-		if err != nil {
-			continue
+		// A zero or negative quantity would lower the price. CreateIntent's
+		// binding already refuses it; add-lounge payloads aren't bound that way.
+		if po.Quantity < 1 {
+			return nil, 0, invalidPreOrder(po.ProductID, models.PreOrderInvalidQuantity,
+				"pre-order quantity for product %s at the %s lounge must be at least 1", po.ProductID, loungeType)
 		}
-		product, err := s.loungeBookingRepo.GetProductByID(productID)
-		if err != nil || product == nil {
-			continue
+		// Refuse (422) a product of another lounge, an inactive one, or an
+		// unknown one, instead of charging for it or dropping it silently.
+		product, err := s.lookUpPreOrderProduct(po.ProductID, loungeID, loungeType)
+		if err != nil {
+			return nil, 0, err
 		}
 
 		var unitPrice float64
@@ -1908,24 +1914,32 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 		return parsed
 	}
 
-	// 2. Calculate additional lounge fares
+	// 2. Price every lounge on the server, as CreateIntent does: the lounge must
+	// be approved and open, pre-orders must be its own products, and the app's
+	// prices are replaced with the lounge's. All lounges are checked before
+	// anything is held, so a refused lounge leaves no capacity hold behind.
+	for _, l := range []struct {
+		payload **models.LoungeIntentPayload
+		label   string
+	}{
+		{&preTripLounge, "pre_trip"},
+		{&transitLounge, "transit"},
+		{&postTripLounge, "post_trip"},
+		{&returnPreTripLounge, "return_pre_trip"},
+		{&returnPostTripLounge, "return_post_trip"},
+	} {
+		priced, priceErr := s.priceAddedLounge(*l.payload, intent.ID, l.label)
+		if priceErr != nil {
+			return nil, priceErr
+		}
+		*l.payload = priced
+	}
+
+	// 3. Hold capacity and take the fares calculated above
 	var preLoungeFare, transitLoungeFare, postLoungeFare, returnPreLoungeFare, returnPostLoungeFare float64
 
 	if preTripLounge != nil {
 		loungeID, _ := uuid.Parse(preTripLounge.LoungeID)
-
-		// 2.1 Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("pre-trip lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("pre-trip lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("pre-trip lounge is temporarily closed")
-		}
-
 		preLoungeFare = preTripLounge.TotalPrice
 		// Create lounge capacity hold using actual lounge date/time
 		expiresAt := time.Now().Add(s.config.IntentTTL)
@@ -1956,19 +1970,6 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 
 	if transitLounge != nil {
 		loungeID, _ := uuid.Parse(transitLounge.LoungeID)
-
-		// 2.2 Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("transit lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("transit lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("transit lounge is temporarily closed")
-		}
-
 		transitLoungeFare = transitLounge.TotalPrice
 		// Create lounge capacity hold using actual lounge date/time
 		expiresAt := time.Now().Add(s.config.IntentTTL)
@@ -1999,19 +2000,6 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 
 	if postTripLounge != nil {
 		loungeID, _ := uuid.Parse(postTripLounge.LoungeID)
-
-		// 2.3 Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("post-trip lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("post-trip lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("post-trip lounge is temporarily closed")
-		}
-
 		postLoungeFare = postTripLounge.TotalPrice
 		// Create lounge capacity hold using actual lounge date/time
 		expiresAt := time.Now().Add(s.config.IntentTTL)
@@ -2042,19 +2030,6 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 
 	if returnPreTripLounge != nil {
 		loungeID, _ := uuid.Parse(returnPreTripLounge.LoungeID)
-
-		// Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("return pre-trip lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("return pre-trip lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("return pre-trip lounge is temporarily closed")
-		}
-
 		returnPreLoungeFare = returnPreTripLounge.TotalPrice
 		expiresAt := time.Now().Add(s.config.IntentTTL)
 
@@ -2084,19 +2059,6 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 
 	if returnPostTripLounge != nil {
 		loungeID, _ := uuid.Parse(returnPostTripLounge.LoungeID)
-
-		// Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("return post-trip lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("return post-trip lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("return post-trip lounge is temporarily closed")
-		}
-
 		returnPostLoungeFare = returnPostTripLounge.TotalPrice
 		expiresAt := time.Now().Add(s.config.IntentTTL)
 
@@ -2141,7 +2103,7 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 		returnPostLoungeFare = intent.PricingSnapshot.ReturnPostLoungeFare
 	}
 
-	// 3. Update intent with lounge data
+	// 4. Update intent with lounge data
 	newExpiresAt := time.Now().Add(s.config.IntentTTL) // Extend the hold timer
 
 	// Prepare updated pricing snapshot. It is copied from the intent, so lines
@@ -2259,12 +2221,12 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 
 	s.logger.WithField("intent_id", intent.ID).Info("AddLoungeToIntent: Lounge data saved successfully")
 
-	// 4. Extend seat holds to match new expiration
+	// 5. Extend seat holds to match new expiration
 	if err := s.intentRepo.ExtendSeatHolds(intent.ID, newExpiresAt); err != nil {
 		s.logger.WithError(err).Warn("Failed to extend seat holds")
 	}
 
-	// 5. Fetch updated intent and verify lounge data was saved
+	// 6. Fetch updated intent and verify lounge data was saved
 	updatedIntent, err := s.intentRepo.GetIntentByID(intent.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get updated intent: %w", err)

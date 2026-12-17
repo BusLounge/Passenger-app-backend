@@ -662,6 +662,31 @@ type GetIntentStatusResponse struct {
 }
 
 // ============================================================================
+// INVALID PRE-ORDER ERROR
+// ============================================================================
+
+// Reasons a lounge pre-order is refused (InvalidPreOrderError.Reason)
+const (
+	PreOrderInvalidProductID = "INVALID_PRODUCT_ID"
+	PreOrderProductNotFound  = "PRODUCT_NOT_FOUND"
+	PreOrderOtherLounge      = "PRODUCT_OF_ANOTHER_LOUNGE"
+	PreOrderProductInactive  = "PRODUCT_INACTIVE"
+	PreOrderNotOrderable     = "PRODUCT_NOT_ORDERABLE"
+	PreOrderInvalidQuantity  = "INVALID_QUANTITY"
+)
+
+// InvalidPreOrderError is returned when a lounge pre-order names a product the
+// passenger can't buy at that lounge: an unknown product, one of another lounge,
+// or one that is switched off. Handlers return it as 422.
+type InvalidPreOrderError struct {
+	ProductID string
+	Reason    string
+	Message   string
+}
+
+func (e *InvalidPreOrderError) Error() string { return e.Message }
+
+// ============================================================================
 // PARTIAL AVAILABILITY ERROR
 // ============================================================================
 
