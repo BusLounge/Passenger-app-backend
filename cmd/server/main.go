@@ -230,7 +230,10 @@ func main() {
 	logger.Info(" DEBUG: Initializing lounge handlers...")
 	loungeOwnerHandler := handlers.NewLoungeOwnerHandler(loungeOwnerRepository, userRepository)
 	loungeRouteRepository := database.NewLoungeRouteRepository(sqlxDB.DB)
-	loungeHandler := handlers.NewLoungeHandler(loungeRepository, loungeOwnerRepository, loungeRouteRepository)
+	// Special Assistance: tiers and lounge services, shown on lounges and in
+	// search (SCRUM-13) and charged on drafts (SCRUM-12)
+	assistanceRepo := database.NewAssistanceRepository(sqlxDB.DB)
+	loungeHandler := handlers.NewLoungeHandler(loungeRepository, loungeOwnerRepository, loungeRouteRepository, assistanceRepo)
 	loungeStaffHandler := handlers.NewLoungeStaffHandler(loungeStaffRepository, loungeRepository, loungeOwnerRepository)
 
 	// Initialize lounge booking system
@@ -297,8 +300,6 @@ func main() {
 	// Initialize search system
 	logger.Info("Initializing search system...")
 	searchRepo := database.NewSearchRepository(db)
-	// Special Assistance tiers: shown in search (SCRUM-13), charged on drafts (SCRUM-12)
-	assistanceRepo := database.NewAssistanceRepository(sqlxDB.DB)
 	searchService := services.NewSearchService(searchRepo, assistanceRepo, logger)
 	searchHandler := handlers.NewSearchHandler(searchService, logger)
 	logger.Info("Search system initialized")

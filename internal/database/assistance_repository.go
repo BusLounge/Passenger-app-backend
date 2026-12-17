@@ -123,6 +123,50 @@ func (r *AssistanceRepository) GetSpecialAssistanceProducts(productIDs []string)
 	return result, nil
 }
 
+// LoungeAssistanceService is a lounge's Special Assistance product.
+type LoungeAssistanceService struct {
+	LoungeID  uuid.UUID `db:"lounge_id"`
+	ProductID uuid.UUID `db:"product_id"`
+	Price     float64   `db:"price"`
+}
+
+// GetLoungeAssistanceServices returns, for each of the given lounges that sells
+// it, the Special Assistance service a passenger can pre-order: a 'service'
+// product in the Special Assistance category that is active and available or
+// pre-orderable (the rule the pre-order check applies, SCRUM-13). Lounges
+// without one are left out of the map. If a lounge has more than one, the
+// oldest is used. One query for any number of lounges.
+func (r *AssistanceRepository) GetLoungeAssistanceServices(loungeIDs []uuid.UUID) (map[uuid.UUID]LoungeAssistanceService, error) {
+	result := make(map[uuid.UUID]LoungeAssistanceService)
+	if len(loungeIDs) == 0 {
+		return result, nil
+	}
+
+	query := `
+		SELECT DISTINCT ON (lounge_id)
+			lounge_id, id AS product_id, price
+		FROM lounge_products
+		WHERE lounge_id = ANY($1::uuid[])
+		  AND category_id = $2
+		  AND product_type::text = 'service'
+		  AND COALESCE(is_active, TRUE)
+		  AND (COALESCE(is_available, TRUE) OR COALESCE(is_pre_orderable, FALSE))
+		ORDER BY lounge_id, created_at, id`
+
+	ids := make([]string, len(loungeIDs))
+	for i, id := range loungeIDs {
+		ids[i] = id.String()
+	}
+	var rows []LoungeAssistanceService
+	if err := r.db.Select(&rows, query, pq.Array(ids), models.SpecialAssistanceCategoryID); err != nil {
+		return nil, fmt.Errorf("failed to look up lounge special assistance: %w", err)
+	}
+	for _, row := range rows {
+		result[row.LoungeID] = row
+	}
+	return result, nil
+}
+
 // ReplaceDrafts replaces all draft requests of an intent and saves the intent's
 // new total, in one transaction. The intent row is locked first and must still
 // have the status and updated_at the caller read; otherwise nothing is written
