@@ -297,7 +297,9 @@ func main() {
 	// Initialize search system
 	logger.Info("Initializing search system...")
 	searchRepo := database.NewSearchRepository(db)
-	searchService := services.NewSearchService(searchRepo, logger)
+	// Special Assistance tiers: shown in search (SCRUM-13), charged on drafts (SCRUM-12)
+	assistanceRepo := database.NewAssistanceRepository(sqlxDB.DB)
+	searchService := services.NewSearchService(searchRepo, assistanceRepo, logger)
 	searchHandler := handlers.NewSearchHandler(searchService, logger)
 	logger.Info("Search system initialized")
 
@@ -399,7 +401,6 @@ func main() {
 	logger.Info("Booking Orchestration system initialized")
 
 	// Special Assistance: drafts on booking intents (SCRUM-12)
-	assistanceRepo := database.NewAssistanceRepository(sqlxDB.DB)
 	assistanceDraftService := services.NewAssistanceDraftService(bookingIntentRepo, assistanceRepo, logger)
 	assistanceHandler := handlers.NewAssistanceHandler(assistanceDraftService, logger)
 
