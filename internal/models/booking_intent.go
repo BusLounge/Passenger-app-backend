@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -159,11 +160,31 @@ type PricingSnapshot struct {
 	PostLoungeFare       float64             `json:"post_lounge_fare"`
 	ReturnPostLoungeFare float64             `json:"return_post_lounge_fare,omitempty"`
 	TransportFare        float64             `json:"transport_fare,omitempty"`
+	BusAssistanceFare    float64             `json:"bus_assistance_fare,omitempty"` // Sum of bus assistance draft prices (tier price per traveler per trip)
 	Total                float64             `json:"total"`
 	Currency             string              `json:"currency"`
 	CalculatedAt         time.Time           `json:"calculated_at"`
 	SeatPrices           map[string]float64  `json:"seat_prices,omitempty"` // seat_id -> price
 	DiscountApplied      *IntentDiscountInfo `json:"discount_applied,omitempty"`
+}
+
+// RecalculateTotal returns the amount the passenger pays for this snapshot:
+// the bus fare less any discount, plus every lounge fare and the bus assistance
+// fare. Every call that changes a fare must use it, so no line is dropped or
+// counted twice.
+func (p PricingSnapshot) RecalculateTotal() float64 {
+	discount := 0.0
+	if p.DiscountApplied != nil {
+		discount = p.DiscountApplied.DiscountAmount
+	}
+	total := (p.BusFare - discount) +
+		p.PreLoungeFare + p.TransitLoungeFare + p.PostLoungeFare +
+		p.ReturnPreLoungeFare + p.ReturnPostLoungeFare +
+		p.BusAssistanceFare
+	if total < 0 {
+		total = 0
+	}
+	return math.Round(total*100) / 100
 }
 
 // IntentDiscountInfo stores discount information
@@ -568,6 +589,7 @@ type PriceBreakdown struct {
 	PostLoungeFare       float64             `json:"post_lounge_fare"`
 	ReturnPreLoungeFare  float64             `json:"return_pre_lounge_fare,omitempty"`
 	ReturnPostLoungeFare float64             `json:"return_post_lounge_fare,omitempty"`
+	BusAssistanceFare    float64             `json:"bus_assistance_fare,omitempty"`
 	Total                float64             `json:"total"`
 	Currency             string              `json:"currency"`
 	DiscountApplied      *IntentDiscountInfo `json:"discount_applied,omitempty"`

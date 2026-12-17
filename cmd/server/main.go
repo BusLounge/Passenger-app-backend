@@ -398,6 +398,11 @@ func main() {
 	)
 	logger.Info("Booking Orchestration system initialized")
 
+	// Special Assistance: drafts on booking intents (SCRUM-12)
+	assistanceRepo := database.NewAssistanceRepository(sqlxDB.DB)
+	assistanceDraftService := services.NewAssistanceDraftService(bookingIntentRepo, assistanceRepo, logger)
+	assistanceHandler := handlers.NewAssistanceHandler(assistanceDraftService, logger)
+
 	// Initialize Complaints System
 	logger.Info(" Initializing Complaints system...")
 	complaintRepo := database.NewComplaintRepository(db)
@@ -997,6 +1002,9 @@ func main() {
 
 			logger.Info("  PATCH /api/v1/booking/intent/:intent_id/add-lounge - Add lounge to intent")
 			bookingOrchestration.PATCH("/intent/:intent_id/add-lounge", bookingOrchestratorHandler.AddLoungeToIntent)
+
+			logger.Info("  PUT /api/v1/booking/intent/:intent_id/assistance - Save assistance drafts")
+			bookingOrchestration.PUT("/intent/:intent_id/assistance", assistanceHandler.SaveAssistanceDrafts)
 
 			logger.Info("  POST /api/v1/booking/confirm - Confirm booking after payment")
 			bookingOrchestration.POST("/confirm", bookingOrchestratorHandler.ConfirmBooking)

@@ -1792,6 +1792,7 @@ func (s *BookingOrchestratorService) GetIntentStatus(
 			PostLoungeFare:       intent.PricingSnapshot.PostLoungeFare,
 			ReturnPreLoungeFare:  intent.PricingSnapshot.ReturnPreLoungeFare,
 			ReturnPostLoungeFare: intent.PricingSnapshot.ReturnPostLoungeFare,
+			BusAssistanceFare:    intent.PricingSnapshot.BusAssistanceFare,
 			Total:                intent.TotalAmount,
 			Currency:             intent.Currency,
 			DiscountApplied:      intent.PricingSnapshot.DiscountApplied,
@@ -2141,23 +2142,17 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 	}
 
 	// 3. Update intent with lounge data
-	discountAmount := 0.0
-	if intent.PricingSnapshot.DiscountApplied != nil {
-		discountAmount = intent.PricingSnapshot.DiscountApplied.DiscountAmount
-	}
-	newTotal := (intent.PricingSnapshot.BusFare - discountAmount) + preLoungeFare + transitLoungeFare + postLoungeFare + returnPreLoungeFare + returnPostLoungeFare
-	if newTotal < 0 {
-		newTotal = 0
-	}
 	newExpiresAt := time.Now().Add(s.config.IntentTTL) // Extend the hold timer
 
-	// Prepare updated pricing snapshot
+	// Prepare updated pricing snapshot. It is copied from the intent, so lines
+	// this call doesn't change (bus fare, discount, bus assistance) are kept.
 	updatedSnapshot := intent.PricingSnapshot
 	updatedSnapshot.PreLoungeFare = preLoungeFare
 	updatedSnapshot.TransitLoungeFare = transitLoungeFare
 	updatedSnapshot.PostLoungeFare = postLoungeFare
 	updatedSnapshot.ReturnPreLoungeFare = returnPreLoungeFare
 	updatedSnapshot.ReturnPostLoungeFare = returnPostLoungeFare
+	newTotal := updatedSnapshot.RecalculateTotal()
 	updatedSnapshot.Total = newTotal
 	updatedSnapshot.CalculatedAt = time.Now()
 
@@ -2364,6 +2359,7 @@ func (s *BookingOrchestratorService) buildIntentResponse(intent *models.BookingI
 			PostLoungeFare:       intent.PricingSnapshot.PostLoungeFare,
 			ReturnPreLoungeFare:  intent.PricingSnapshot.ReturnPreLoungeFare,
 			ReturnPostLoungeFare: intent.PricingSnapshot.ReturnPostLoungeFare,
+			BusAssistanceFare:    intent.PricingSnapshot.BusAssistanceFare,
 			Total:                intent.TotalAmount,
 			Currency:             intent.Currency,
 			DiscountApplied:      intent.PricingSnapshot.DiscountApplied,
