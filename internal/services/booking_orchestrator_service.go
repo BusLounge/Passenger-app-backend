@@ -43,6 +43,7 @@ type BookingOrchestratorService struct {
 	loungeBookingRepo    *database.LoungeBookingRepository
 	loungeRepo           *database.LoungeRepository
 	loungePricing        loungePricingStore // lounge, lounge price and products, for pricing a lounge
+	assistanceActivator  draftActivator     // assistance drafts activated on confirmation (SCRUM-14)
 	busOwnerRouteRepo    *database.BusOwnerRouteRepository
 	transportBookingRepo *database.TransportBookingRepository
 	passengerRepo        *database.PassengerRepository
@@ -66,13 +67,14 @@ func NewBookingOrchestratorService(
 	transportBookingRepo *database.TransportBookingRepository,
 	passengerRepo *database.PassengerRepository,
 	transactionRepo database.TransactionRepository,
+	assistanceRepo *database.AssistanceRepository,
 	payableService *PAYableService,
 	walletService *WalletService,
 	smsGateway sms.SMSGateway,
 	config BookingOrchestratorConfig,
 	logger *logrus.Logger,
 ) *BookingOrchestratorService {
-	return &BookingOrchestratorService{
+	svc := &BookingOrchestratorService{
 		intentRepo:           intentRepo,
 		tripSeatRepo:         tripSeatRepo,
 		scheduledTripRepo:    scheduledTripRepo,
@@ -90,6 +92,10 @@ func NewBookingOrchestratorService(
 		config:               config,
 		logger:               logger,
 	}
+	if assistanceRepo != nil { // a nil pointer in the interface would not compare as nil
+		svc.assistanceActivator = assistanceRepo
+	}
+	return svc
 }
 
 // getLoyaltyTierAndDiscount calculates tier name and bus fare discount percentage based on points
@@ -1024,6 +1030,8 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 	_, _, _ = returnBusBookingID, returnPreLoungeBookingID, returnPostLoungeBookingID
 	var masterRef string
 	var masterBookingID *uuid.UUID
+	// Lounge bookings created below, for activating lounge assistance drafts
+	var confirmedLounges []database.ConfirmedLoungeBooking
 
 	// Create bus booking if present
 	if intent.GetBusIntent() != nil {
@@ -1121,6 +1129,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		} else {
 			id := preLoungeBooking.ID
 			preLoungeBookingID = &id
+			confirmedLounges = append(confirmedLounges, confirmedLounge(models.LegTypeLoungePreOutbound, preLoungeBooking))
 			s.logger.WithFields(logrus.Fields{
 				"pre_lounge_booking_id": id,
 				"booking_reference":     preLoungeBooking.BookingReference,
@@ -1137,6 +1146,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 				} else {
 					id := returnPreBooking.ID
 					returnPreLoungeBookingID = &id
+					confirmedLounges = append(confirmedLounges, confirmedLounge(models.LegTypeLoungePreReturn, returnPreBooking))
 					// We don't link the return lounge booking ID back to the intents table since it requires no schema changes
 					s.logger.WithField("return_pre_lounge_booking_id", returnPreBooking.ID).Info("Return pre-trip lounge booking inserted successfully")
 
@@ -1170,6 +1180,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		} else {
 			id := transitLoungeBooking.ID
 			transitLoungeBookingID = &id
+			confirmedLounges = append(confirmedLounges, confirmedLounge(models.LegTypeTransitLounge, transitLoungeBooking))
 			if masterRef == "" {
 				masterRef = transitLoungeBooking.BookingReference
 			}
@@ -1193,6 +1204,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		} else {
 			id := postLoungeBooking.ID
 			postLoungeBookingID = &id
+			confirmedLounges = append(confirmedLounges, confirmedLounge(models.LegTypeLoungePostOutbound, postLoungeBooking))
 			if masterRef == "" {
 				masterRef = postLoungeBooking.BookingReference
 			}
@@ -1205,6 +1217,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 				} else {
 					id := returnPostBooking.ID
 					returnPostLoungeBookingID = &id
+					confirmedLounges = append(confirmedLounges, confirmedLounge(models.LegTypeLoungePostReturn, returnPostBooking))
 					s.logger.WithField("return_post_lounge_booking_id", returnPostBooking.ID).Info("Return post-trip lounge booking inserted successfully")
 
 					s.loungeBookingRepo.UpdateLoungeBookingStatus(returnPostBooking.ID, models.LoungeBookingStatusConfirmed)
@@ -1219,8 +1232,10 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		}
 	}
 
-	// 8. Mark intent as confirmed
-	if err := s.intentRepo.UpdateIntentConfirmed(intent.ID); err != nil {
+	// 8. Mark intent as confirmed and, in the same transaction, turn its
+	// assistance drafts into requests linked to the bookings just created
+	// (SCRUM-14). Drafts whose lounge booking failed above are expired.
+	if err := s.confirmIntentWithAssistance(intent.ID, masterBookingID, confirmedLounges); err != nil {
 		return nil, fmt.Errorf("failed to mark intent as confirmed: %w", err)
 	}
 

@@ -105,3 +105,41 @@ type SaveAssistanceDraftsResponse struct {
 	TotalAmount       float64             `json:"total_amount"`
 	Currency          string              `json:"currency"`
 }
+
+// AssistanceRequestDetail is one request in a booking's assistance_requests
+// (GET /bookings/:id, SCRUM-14): what was asked for, where, its status, the
+// price paid for bus assistance, and its history.
+type AssistanceRequestDetail struct {
+	ID             string    `json:"id" db:"id"`
+	ServiceType    string    `json:"service_type" db:"service_type"` // bus or lounge
+	SegmentKey     string    `json:"segment_key" db:"segment_key"`   // e.g. bus_outbound, lounge_pre_outbound
+	TravelerRef    string    `json:"traveler_ref" db:"traveler_ref"`
+	AssistanceType string    `json:"assistance_type" db:"assistance_type"`
+	Notes          *string   `json:"notes" db:"notes"`
+	Status         string    `json:"status" db:"status"`
+	PricePaid      *float64  `json:"price_paid" db:"price_paid"` // bus only; null for lounge
+	CreatedAt      time.Time `json:"created_at" db:"created_at"`
+
+	// Bus
+	ScheduledTripID *string `json:"scheduled_trip_id,omitempty" db:"scheduled_trip_id"`
+	TripSeatID      *string `json:"trip_seat_id,omitempty" db:"trip_seat_id"`
+	SeatNumber      *string `json:"seat_number,omitempty" db:"seat_number"`
+
+	// Lounge
+	LoungeID            *string `json:"lounge_id,omitempty" db:"lounge_id"`
+	LoungeBookingID     *string `json:"lounge_booking_id,omitempty" db:"lounge_booking_id"`
+	LoungeGuestPosition *int    `json:"lounge_guest_position,omitempty" db:"lounge_guest_position"`
+	GuestName           *string `json:"guest_name,omitempty" db:"guest_name"`
+
+	History []AssistanceHistoryEntry `json:"history" db:"-"`
+}
+
+// AssistanceHistoryEntry is one status change of a request, oldest first.
+type AssistanceHistoryEntry struct {
+	RequestID string    `json:"-" db:"request_id"`
+	At        time.Time `json:"at" db:"created_at"`
+	From      *string   `json:"from" db:"previous_status"`
+	To        string    `json:"to" db:"new_status"`
+	Role      string    `json:"role" db:"updated_by_role"`
+	Note      *string   `json:"note" db:"notes"`
+}

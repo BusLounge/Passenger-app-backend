@@ -1176,15 +1176,34 @@ func (r *LoungeBookingRepository) ConfirmLoungeBooking(bookingID uuid.UUID) erro
 	return r.UpdateLoungeBookingStatus(bookingID, models.LoungeBookingStatusConfirmed)
 }
 
-// CancelLoungeBooking cancels a booking with reason
-func (r *LoungeBookingRepository) CancelLoungeBooking(bookingID uuid.UUID, reason *string) error {
+// CancelLoungeBooking cancels a booking with reason, for the passenger who owns
+// it. Its Special Assistance requests that are still requested or acknowledged
+// are cancelled in the same transaction (SCRUM-14). It returns how many were.
+func (r *LoungeBookingRepository) CancelLoungeBooking(bookingID, passengerID uuid.UUID, reason *string) (int, error) {
+	tx, err := r.db.Beginx()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
 	query := `
 		UPDATE lounge_bookings 
 		SET status = 'cancelled', cancelled_at = NOW(), cancellation_reason = $2, updated_at = NOW()
 		WHERE id = $1
 	`
-	_, err := r.db.Exec(query, bookingID, reason)
-	return err
+	if _, err := tx.Exec(query, bookingID, reason); err != nil {
+		return 0, err
+	}
+
+	assistance, err := cancelAssistanceRequestsTx(tx, assistanceScopeLoungeBooking, bookingID.String(), passengerID.String(), assistanceNoteLoungeCancelled)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return assistance.Cancelled, nil
 }
 
 // CheckInGuest marks a guest as checked in

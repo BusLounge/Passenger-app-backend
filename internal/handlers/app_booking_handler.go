@@ -25,6 +25,7 @@ type AppBookingHandler struct {
 	walletService *services.WalletService
 	smsGateway    sms.SMSGateway
 	logger        *logrus.Logger
+	assistance    bookingAssistanceStore // assistance requests in booking details (SCRUM-14)
 }
 
 // NewAppBookingHandler creates a new AppBookingHandler
@@ -36,8 +37,9 @@ func NewAppBookingHandler(
 	walletService *services.WalletService,
 	smsGateway sms.SMSGateway,
 	logger *logrus.Logger,
+	assistanceRepo *database.AssistanceRepository,
 ) *AppBookingHandler {
-	return &AppBookingHandler{
+	h := &AppBookingHandler{
 		bookingRepo:   bookingRepo,
 		tripRepo:      tripRepo,
 		tripSeatRepo:  tripSeatRepo,
@@ -46,6 +48,10 @@ func NewAppBookingHandler(
 		smsGateway:    smsGateway,
 		logger:        logger,
 	}
+	if assistanceRepo != nil { // a nil pointer in the interface would not compare as nil
+		h.assistance = assistanceRepo
+	}
+	return h
 }
 
 // CreateBooking creates a new bus booking
@@ -347,7 +353,7 @@ func (h *AppBookingHandler) GetExpiredOrCancelledBookings(c *gin.Context) {
 
 // GetBookingByID retrieves a specific booking
 // @Summary Get booking by ID
-// @Description Get booking details by ID
+// @Description Get booking details by ID, with its assistance_requests: each request's service, segment, traveler, type, status, price paid (bus) and history (SCRUM-14)
 // @Tags App Bookings
 // @Produce json
 // @Param id path string true "Booking ID"
@@ -382,12 +388,12 @@ func (h *AppBookingHandler) GetBookingByID(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, booking)
+	c.JSON(http.StatusOK, h.withAssistanceRequests(booking))
 }
 
 // GetBookingByReference retrieves a booking by reference
 // @Summary Get booking by reference
-// @Description Get booking details by booking reference
+// @Description Get booking details by booking reference, with its assistance_requests (as GET /bookings/{id})
 // @Tags App Bookings
 // @Produce json
 // @Param reference path string true "Booking Reference"
@@ -422,7 +428,7 @@ func (h *AppBookingHandler) GetBookingByReference(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, booking)
+	c.JSON(http.StatusOK, h.withAssistanceRequests(booking))
 }
 
 // ConfirmPayment confirms payment for a booking
@@ -565,7 +571,7 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 
 // CancelBooking cancels a booking
 // @Summary Cancel booking
-// @Description Cancel a booking and release seats
+// @Description Cancel a booking and release seats. Special Assistance requests on the cancelled booking or legs that are still requested or acknowledged are cancelled too; when refund_amount is sent, 90% of their bus assistance price is added to it (assistance_refund_amount) (SCRUM-14)
 // @Tags App Bookings
 // @Accept json
 // @Produce json
@@ -632,10 +638,10 @@ func (h *AppBookingHandler) CancelBooking(c *gin.Context) {
 	if !requestRefund {
 		refundAmount = 0
 	} else if refundAmount <= 0 {
-		refundAmount = booking.TotalAmount * 0.90
+		refundAmount = booking.TotalAmount * cancellationRefundRate
 	}
 
-	refund, err := h.bookingRepo.CancelBooking(
+	result, err := h.bookingRepo.CancelBooking(
 		bookingID,
 		userCtx.UserID.String(),
 		reason,
@@ -643,6 +649,7 @@ func (h *AppBookingHandler) CancelBooking(c *gin.Context) {
 		refundAmount,
 		refundDest,
 		requestRefund,
+		assistanceRefundRate(requestRefund, req.RefundAmount),
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to cancel booking", "details": err.Error()})
@@ -650,13 +657,35 @@ func (h *AppBookingHandler) CancelBooking(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":            "Cancellation processed successfully",
-		"booking_id":         bookingID,
-		"refund_needed":      booking.IsPaid(),
-		"refund_amount":      refundAmount,
-		"refund_destination": refundDest,
-		"refund":             refund,
+		"message":                       "Cancellation processed successfully",
+		"booking_id":                    bookingID,
+		"refund_needed":                 booking.IsPaid(),
+		"refund_amount":                 result.RefundAmount,
+		"refund_destination":            refundDest,
+		"refund":                        result.Refund,
+		"assistance_requests_cancelled": result.AssistanceCancelled,
+		"assistance_refund_amount":      result.AssistanceRefund,
 	})
+}
+
+// cancellationRefundRate is the share of a cancelled booking's price refunded:
+// 90%, after the 10% cancellation fee. The passenger app applies the same fee
+// when it works out refund_amount.
+const cancellationRefundRate = 0.90
+
+// assistanceRefundRate returns the share of the cancelled bus assistance price
+// (price_paid of the Special Assistance requests cancelled) to add to the
+// refund (SCRUM-14).
+//
+// The app sends refund_amount as 90% of the cancelled legs' prices, and a bus
+// leg's price is its fare without assistance, so the assistance is added at
+// the same rate. With no refund_amount sent, the refund is 90% of the booking
+// total, which already includes the assistance, so nothing is added.
+func assistanceRefundRate(requestRefund bool, appRefundAmount float64) float64 {
+	if !requestRefund || appRefundAmount <= 0 {
+		return 0
+	}
+	return cancellationRefundRate
 }
 
 // CancelTransportBooking cancels a transport booking

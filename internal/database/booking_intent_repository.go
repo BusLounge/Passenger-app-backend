@@ -229,24 +229,40 @@ func (r *BookingIntentRepository) UpdateIntentConfirmed(intentID uuid.UUID) erro
 	return nil
 }
 
-// UpdateIntentExpired marks intent as expired
+// UpdateIntentExpired marks intent as expired, and expires its Special
+// Assistance drafts in the same transaction (SCRUM-14)
 func (r *BookingIntentRepository) UpdateIntentExpired(intentID uuid.UUID) error {
-	query := `
+	return r.endIntent(intentID, `
 		UPDATE booking_intents 
 		SET status = 'expired', expired_at = NOW(), updated_at = NOW()
-		WHERE id = $1 AND status IN ('held', 'payment_pending')`
-	_, err := r.db.Exec(query, intentID)
-	return err
+		WHERE id = $1 AND status IN ('held', 'payment_pending')`, draftExpiredIntentNote)
 }
 
-// UpdateIntentCancelled marks intent as cancelled
+// UpdateIntentCancelled marks intent as cancelled, and expires its Special
+// Assistance drafts in the same transaction (SCRUM-14)
 func (r *BookingIntentRepository) UpdateIntentCancelled(intentID uuid.UUID) error {
-	query := `
+	return r.endIntent(intentID, `
 		UPDATE booking_intents 
 		SET status = 'cancelled', updated_at = NOW()
-		WHERE id = $1 AND status IN ('held', 'payment_pending')`
-	_, err := r.db.Exec(query, intentID)
-	return err
+		WHERE id = $1 AND status IN ('held', 'payment_pending')`, draftCancelledIntentNote)
+}
+
+// endIntent runs statusUpdate (which moves the intent, $1, to expired or
+// cancelled) and expires the intent's assistance drafts, in one transaction.
+func (r *BookingIntentRepository) endIntent(intentID uuid.UUID, statusUpdate, draftNote string) error {
+	tx, err := r.db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(statusUpdate, intentID); err != nil {
+		return err
+	}
+	if _, err := expireIntentDraftsTx(tx, intentID, draftNote); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpdateIntentPricingAndLegs updates an intent's pricing snapshot, total amount, expiration, and stores new legs.
@@ -486,6 +502,11 @@ func (r *BookingIntentRepository) ExpireIntentAndReleaseHolds(intentID uuid.UUID
 	// 3. Release lounge holds
 	_, err = tx.Exec(`UPDATE lounge_capacity_holds SET status = 'released' WHERE intent_id = $1 AND status = 'held'`, intentID)
 	if err != nil {
+		return err
+	}
+
+	// 4. Expire Special Assistance drafts (SCRUM-14)
+	if _, err = expireIntentDraftsTx(tx, intentID, draftExpiredIntentNote); err != nil {
 		return err
 	}
 

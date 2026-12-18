@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -731,8 +732,25 @@ func (r *AppBookingRepository) UpdatePaymentStatus(
 	return err
 }
 
-// CancelBooking cancels a booking and releases seats with refund processing
-func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *string, cancelLegs []string, refundAmount float64, refundDestination string, requestRefund bool) (*models.Refund, error) {
+// BookingCancellation is the result of CancelBooking.
+type BookingCancellation struct {
+	Refund *models.Refund // nil when no refund was requested
+	// RefundAmount is the amount refunded: the fare refund passed in, plus the
+	// assistance refund.
+	RefundAmount float64
+	// Special Assistance requests cancelled with the booking (SCRUM-14), and the
+	// part of RefundAmount that is for their bus assistance price.
+	AssistanceCancelled int
+	AssistanceRefund    float64
+}
+
+// CancelBooking cancels a booking and releases seats with refund processing.
+//
+// Special Assistance requests on the cancelled booking or legs that are still
+// requested or acknowledged are cancelled in the same transaction (SCRUM-14).
+// assistanceRefundRate is the share of their bus price_paid added to the
+// refund: 0 when refundAmount already covers it or no refund is due.
+func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *string, cancelLegs []string, refundAmount float64, refundDestination string, requestRefund bool, assistanceRefundRate float64) (*BookingCancellation, error) {
 	tx, err := r.db.Beginx()
 	if err != nil {
 		return nil, err
@@ -758,6 +776,7 @@ func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *s
 	_ = tx.QueryRowx("SELECT booking_reference, total_amount, booking_status FROM bookings WHERE id = $1", actualBookingID).Scan(&bRef, &bTotal, &bStatus)
 
 	var singleLegUUID *uuid.UUID
+	var assistance AssistanceCancellation
 	reasonStr := ""
 	if reason != nil {
 		reasonStr = *reason
@@ -833,6 +852,12 @@ func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *s
 			return nil, fmt.Errorf("failed to cancel lounge bookings: %w", err)
 		}
 
+		// Cancel the booking's Special Assistance requests (SCRUM-14)
+		assistance, err = cancelAssistanceRequestsTx(tx, assistanceScopeBooking, actualBookingID, userID, assistanceNoteBookingCancelled)
+		if err != nil {
+			return nil, err
+		}
+
 		// Cancel transport bookings
 		_, _ = tx.Exec(`
 			UPDATE transport_bookings 
@@ -874,11 +899,18 @@ func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *s
 							WHERE bus_booking_id::text = $1 OR bus_booking_id IN (SELECT id FROM bus_bookings WHERE booking_id::text = $1)
 						)`,
 						legID)
+
+					// Cancel the leg's Special Assistance requests (SCRUM-14)
+					legAssistance, aErr := cancelAssistanceRequestsTx(tx, assistanceScopeBusLeg, legID, userID, assistanceNoteLegCancelled)
+					if aErr != nil {
+						return nil, aErr
+					}
+					assistance.add(legAssistance)
 				}
 			}
 
 			// 2. Check if leg is lounge booking
-			_, _ = tx.Exec(`
+			resLounge, errLounge := tx.Exec(`
 				UPDATE lounge_bookings 
 				SET status = 'cancelled',
 				    cancelled_at = NOW(),
@@ -886,6 +918,16 @@ func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *s
 				    updated_at = NOW()
 				WHERE id::text = $2 AND status != 'cancelled'`,
 				reason, legID)
+			if errLounge == nil {
+				if rows, _ := resLounge.RowsAffected(); rows > 0 {
+					// Cancel the lounge booking's Special Assistance requests (SCRUM-14)
+					legAssistance, aErr := cancelAssistanceRequestsTx(tx, assistanceScopeLoungeBooking, legID, userID, assistanceNoteLegCancelled)
+					if aErr != nil {
+						return nil, aErr
+					}
+					assistance.add(legAssistance)
+				}
+			}
 
 			// 3. Check if leg is transport booking
 			_, _ = tx.Exec(`
@@ -934,6 +976,14 @@ func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *s
 				return nil, fmt.Errorf("failed to update partial cancel on master booking: %w", err)
 			}
 		}
+	}
+
+	// The bus assistance price of the requests just cancelled is refunded with
+	// the fare, at the same rate (SCRUM-14)
+	var assistanceRefund float64
+	if requestRefund && assistanceRefundRate > 0 && assistance.BusPricePaid > 0 {
+		assistanceRefund = math.Round(assistance.BusPricePaid*assistanceRefundRate*100) / 100
+		refundAmount += assistanceRefund
 	}
 
 	var refund *models.Refund
@@ -1015,7 +1065,12 @@ func (r *AppBookingRepository) CancelBooking(bookingID, userID string, reason *s
 		return nil, err
 	}
 
-	return refund, nil
+	return &BookingCancellation{
+		Refund:              refund,
+		RefundAmount:        refundAmount,
+		AssistanceCancelled: assistance.Cancelled,
+		AssistanceRefund:    assistanceRefund,
+	}, nil
 }
 
 // CancelTransportBooking cancels a specific transport booking

@@ -98,6 +98,16 @@ func (s *IntentExpirationService) processExpiredIntents() {
 	} else if expiredSeats > 0 {
 		s.logger.WithField("count", expiredSeats).Info("Released expired seat holds")
 	}
+
+	// 4. Expire Special Assistance drafts of intents past their expiry time and
+	// never confirmed, such as those left in payment_pending, which step 1
+	// doesn't pick up. Only drafts change (SCRUM-14).
+	staleDrafts, err := s.intentRepo.ExpireStaleAssistanceDrafts(database.StaleDraftGrace)
+	if err != nil {
+		s.logger.WithError(err).Error("Failed to expire stale assistance drafts")
+	} else if staleDrafts > 0 {
+		s.logger.WithField("count", staleDrafts).Info("Expired assistance drafts of unpaid intents")
+	}
 }
 
 // expireIntent marks an intent as expired and releases all its holds

@@ -339,6 +339,7 @@ func main() {
 		walletService,
 		smsGateway,
 		logger,
+		assistanceRepo, // assistance requests in booking details (SCRUM-14)
 	)
 	staffBookingHandler := handlers.NewStaffBookingHandler(appBookingRepo)
 	logger.Info("App booking system initialized")
@@ -385,6 +386,7 @@ func main() {
 		transportBookingRepo,
 		passengerRepository,
 		transactionRepo,
+		assistanceRepo, // activates assistance drafts on confirmation (SCRUM-14)
 		payableService,
 		walletService,
 		smsGateway,

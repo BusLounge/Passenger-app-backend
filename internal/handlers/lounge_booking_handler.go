@@ -1277,7 +1277,8 @@ func (h *LoungeBookingHandler) CancelLoungeBooking(c *gin.Context) {
 		reason = nil
 	}
 
-	if err := h.bookingRepo.CancelLoungeBooking(bookingID, reason); err != nil {
+	assistanceCancelled, err := h.bookingRepo.CancelLoungeBooking(bookingID, userCtx.UserID, reason)
+	if err != nil {
 		log.Printf("ERROR: Failed to cancel lounge booking: %v", err)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "cancel_failed",
@@ -1287,8 +1288,9 @@ func (h *LoungeBookingHandler) CancelLoungeBooking(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":    "Booking cancelled successfully",
-		"booking_id": bookingID,
+		"message":                       "Booking cancelled successfully",
+		"booking_id":                    bookingID,
+		"assistance_requests_cancelled": assistanceCancelled,
 	})
 }
 
