@@ -24,6 +24,9 @@ import (
 // The passenger chooses assistance before paying, but the booking only exists
 // after payment, so the choices are saved as drafts on the booking intent.
 // SCRUM-14 turns them into real requests on confirmation.
+//
+// Assistance is requested on buses only. Lounges list special assistance as
+// an amenity, which is information only, so lounge drafts are refused.
 // ============================================================================
 
 // Error codes returned in AssistanceError.Code
@@ -41,12 +44,9 @@ const (
 	AssistErrInvalidFields         = "INVALID_FIELDS"
 	AssistErrTripNotOnIntent       = "TRIP_OR_SEAT_NOT_ON_INTENT"
 	AssistErrNoActiveTier          = "NO_ACTIVE_TIER"
-	AssistErrLoungeNotOnIntent     = "LOUNGE_VISIT_NOT_ON_INTENT"
-	AssistErrInvalidGuestPosition  = "INVALID_GUEST_POSITION"
-	AssistErrQuantityMismatch      = "ASSISTANCE_QUANTITY_MISMATCH"
+	AssistErrLoungeNotOffered      = "LOUNGE_ASSISTANCE_NOT_OFFERED"
 	AssistErrDuplicateTraveler     = "DUPLICATE_TRAVELER"
 	AssistErrDuplicateSeat         = "DUPLICATE_SEAT"
-	AssistErrDuplicateGuest        = "DUPLICATE_GUEST"
 )
 
 // AssistanceError is a rejected request: the HTTP status, a stable code for the
@@ -79,7 +79,6 @@ type assistanceIntentStore interface {
 
 type assistanceDraftStore interface {
 	GetActiveTiersForTrips(tripIDs []string) (map[string]database.TripAssistanceTier, error)
-	GetSpecialAssistanceProducts(productIDs []string) (map[string]string, error)
 	ReplaceDrafts(intentID uuid.UUID, expectedStatus models.BookingIntentStatus, expectedUpdatedAt time.Time,
 		drafts []models.AssistanceRequest, newTotal float64, snapshot models.PricingSnapshot) error
 }
@@ -145,15 +144,8 @@ func (s *AssistanceDraftService) SaveDrafts(
 		}
 	}
 
-	// Special Assistance products are needed for every lounge visit, even with
-	// no lounge drafts: a visit with an assistance pre-order needs its drafts.
-	saProducts, err := s.store.GetSpecialAssistanceProducts(segments.preOrderProductIDs())
-	if err != nil {
-		return nil, err
-	}
-
 	now := s.now()
-	drafts, busFare, aerr := buildAssistanceDrafts(intent, userID, inputs, segments, tiers, saProducts, now)
+	drafts, busFare, aerr := buildAssistanceDrafts(intent, userID, inputs, segments, tiers, now)
 	if aerr != nil {
 		return nil, aerr
 	}
@@ -177,7 +169,7 @@ func (s *AssistanceDraftService) SaveDrafts(
 	}
 	if errors.Is(err, database.ErrDuplicateAssistanceDraft) {
 		return nil, assistErr(http.StatusUnprocessableEntity, AssistErrDuplicateTraveler,
-			"a traveler has more than one draft for the same bus trip or lounge visit")
+			"a traveler has more than one draft for the same bus trip")
 	}
 	if err != nil {
 		return nil, err
@@ -204,40 +196,23 @@ func (s *AssistanceDraftService) SaveDrafts(
 // What is on the intent
 // ----------------------------------------------------------------------------
 
-// loungeVisit is one lounge leg of the intent.
-type loungeVisit struct {
-	LoungeID   string
-	GuestCount int
-	PreOrders  []models.LoungeIntentPreOrder
-}
-
-// intentSegments lists the bus trips and lounge visits on an intent, by segment
-// key (the leg type).
+// intentSegments lists the bus trips on an intent, by segment key (the leg
+// type).
 type intentSegments struct {
 	// segment key -> scheduled trip ID -> set of trip seat IDs
 	bus map[string]map[string]map[string]bool
-	// segment key -> lounge visit
-	lounges map[string]loungeVisit
 }
 
 func isBusSegment(key string) bool { return strings.HasPrefix(key, "bus_") }
-
-func isLoungeSegment(key string) bool {
-	return strings.HasPrefix(key, "lounge_") || key == string(models.LegTypeTransitLounge)
-}
 
 // collectIntentSegments reads the intent's legs. Where a leg type appears more
 // than once, the first one is used, the same as the intent's Get*Intent helpers
 // and ConfirmBooking.
 func collectIntentSegments(intent *models.BookingIntent) (intentSegments, error) {
-	seg := intentSegments{
-		bus:     map[string]map[string]map[string]bool{},
-		lounges: map[string]loungeVisit{},
-	}
+	seg := intentSegments{bus: map[string]map[string]map[string]bool{}}
 	for _, leg := range intent.Legs {
 		key := string(leg.LegType)
-		switch {
-		case isBusSegment(key):
+		if isBusSegment(key) {
 			if _, seen := seg.bus[key]; seen {
 				continue
 			}
@@ -262,20 +237,6 @@ func collectIntentSegments(intent *models.BookingIntent) (intentSegments, error)
 				addSeats(l.ScheduledTripID, l.Seats)
 			}
 			seg.bus[key] = trips
-
-		case isLoungeSegment(key):
-			if _, seen := seg.lounges[key]; seen {
-				continue
-			}
-			var p models.LoungeIntentPayload
-			if err := json.Unmarshal(leg.LegIntent, &p); err != nil {
-				return seg, fmt.Errorf("failed to read %s leg: %w", key, err)
-			}
-			guests := len(p.Guests)
-			if guests == 0 {
-				guests = p.GuestCount
-			}
-			seg.lounges[key] = loungeVisit{LoungeID: p.LoungeID, GuestCount: guests, PreOrders: p.PreOrders}
 		}
 	}
 	return seg, nil
@@ -291,42 +252,25 @@ func (s intentSegments) tripIDs() []string {
 	return sortedKeys(set)
 }
 
-func (s intentSegments) preOrderProductIDs() []string {
-	set := map[string]bool{}
-	for _, v := range s.lounges {
-		for _, po := range v.PreOrders {
-			if po.ProductID != "" {
-				set[po.ProductID] = true
-			}
-		}
-	}
-	return sortedKeys(set)
-}
-
 // ----------------------------------------------------------------------------
 // Validation and pricing (no database)
 // ----------------------------------------------------------------------------
 
 // buildAssistanceDrafts checks every draft against the intent and returns the
-// rows to save and the bus assistance fare. tiers maps trip ID to its tier;
-// saProducts maps Special Assistance product ID to its lounge ID.
+// rows to save and the bus assistance fare. tiers maps trip ID to its tier.
 func buildAssistanceDrafts(
 	intent *models.BookingIntent,
 	userID uuid.UUID,
 	inputs []models.AssistanceDraftInput,
 	segments intentSegments,
 	tiers map[string]database.TripAssistanceTier,
-	saProducts map[string]string,
 	now time.Time,
 ) ([]models.AssistanceRequest, float64, *AssistanceError) {
 	drafts := make([]models.AssistanceRequest, 0, len(inputs))
 	busFare := 0.0
 
-	seenTravelerTrip := map[string]bool{}  // C2, bus: traveler + trip
-	seenSeat := map[string]bool{}          // one draft per seat
-	seenTravelerVisit := map[string]bool{} // C2, lounge: traveler + visit
-	seenGuest := map[string]bool{}         // one draft per guest position
-	loungeDraftCount := map[string]int{}   // segment -> drafts
+	seenTravelerTrip := map[string]bool{} // C2: traveler + trip
+	seenSeat := map[string]bool{}         // one draft per seat
 
 	intentID := intent.ID
 
@@ -412,65 +356,14 @@ func buildAssistanceDrafts(
 			busFare += price
 
 		case models.AssistanceServiceLounge:
-			if in.ScheduledTripID != nil || in.TripSeatID != nil {
-				return nil, 0, draftErr(i, AssistErrInvalidFields, "scheduled_trip_id and trip_seat_id are not allowed on a lounge draft")
-			}
-			visit, ok := segments.lounges[segmentKey]
-			if !ok {
-				return nil, 0, draftErr(i, AssistErrLoungeNotOnIntent, "segment %q is not a lounge visit on this intent", segmentKey)
-			}
-			if in.LoungeGuestPosition == nil {
-				return nil, 0, draftErr(i, AssistErrInvalidFields, "lounge_guest_position is required on a lounge draft")
-			}
-			pos := *in.LoungeGuestPosition
-			if pos < 1 || pos > visit.GuestCount {
-				return nil, 0, draftErr(i, AssistErrInvalidGuestPosition,
-					"lounge_guest_position must be between 1 and %d for segment %q", visit.GuestCount, segmentKey)
-			}
-			if k := travelerRef + "|" + segmentKey; seenTravelerVisit[k] {
-				return nil, 0, draftErr(i, AssistErrDuplicateTraveler,
-					"traveler %q already has a draft for segment %q", travelerRef, segmentKey)
-			} else {
-				seenTravelerVisit[k] = true
-			}
-			if k := fmt.Sprintf("%s|%d", segmentKey, pos); seenGuest[k] {
-				return nil, 0, draftErr(i, AssistErrDuplicateGuest,
-					"guest %d of segment %q already has a draft", pos, segmentKey)
-			} else {
-				seenGuest[k] = true
-			}
-
-			loungeID := visit.LoungeID
-			draft.LoungeID = &loungeID
-			draft.LoungeGuestPosition = &pos
-			loungeDraftCount[segmentKey]++
+			return nil, 0, draftErr(i, AssistErrLoungeNotOffered,
+				"lounges list special assistance as an amenity; it can't be requested or paid for")
 
 		default:
-			return nil, 0, draftErr(i, AssistErrInvalidServiceType, "service_type must be bus or lounge")
+			return nil, 0, draftErr(i, AssistErrInvalidServiceType, "service_type must be bus")
 		}
 
 		drafts = append(drafts, draft)
-	}
-
-	// T06: for each lounge visit, drafts = quantity of the Special Assistance
-	// pre-order, so what the passenger pays matches what staff see.
-	visitKeys := make([]string, 0, len(segments.lounges))
-	for k := range segments.lounges {
-		visitKeys = append(visitKeys, k)
-	}
-	sort.Strings(visitKeys)
-	for _, key := range visitKeys {
-		visit := segments.lounges[key]
-		ordered := 0
-		for _, po := range visit.PreOrders {
-			if lounge, ok := saProducts[po.ProductID]; ok && lounge == visit.LoungeID {
-				ordered += po.Quantity
-			}
-		}
-		if sent := loungeDraftCount[key]; sent != ordered {
-			return nil, 0, assistErr(http.StatusUnprocessableEntity, AssistErrQuantityMismatch,
-				"segment %q has %d Special Assistance pre-order(s) but %d lounge draft(s); they must be equal", key, ordered, sent)
-		}
 	}
 
 	return drafts, math.Round(busFare*100) / 100, nil

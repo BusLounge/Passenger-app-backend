@@ -21,7 +21,6 @@ type LoungeHandler struct {
 	loungeRepo      *database.LoungeRepository
 	loungeOwnerRepo *database.LoungeOwnerRepository
 	loungeRouteRepo *database.LoungeRouteRepository
-	assistance      loungeAssistanceStore // special_assistance on each lounge (SCRUM-13)
 }
 
 // NewLoungeHandler creates a new lounge handler
@@ -29,17 +28,12 @@ func NewLoungeHandler(
 	loungeRepo *database.LoungeRepository,
 	loungeOwnerRepo *database.LoungeOwnerRepository,
 	loungeRouteRepo *database.LoungeRouteRepository,
-	assistanceRepo *database.AssistanceRepository,
 ) *LoungeHandler {
-	h := &LoungeHandler{
+	return &LoungeHandler{
 		loungeRepo:      loungeRepo,
 		loungeOwnerRepo: loungeOwnerRepo,
 		loungeRouteRepo: loungeRouteRepo,
 	}
-	if assistanceRepo != nil { // a nil pointer in the interface would not compare as nil
-		h.assistance = assistanceRepo
-	}
-	return h
 }
 
 // ===================================================================
@@ -367,31 +361,27 @@ func (h *LoungeHandler) GetLoungeByID(c *gin.Context) {
 		loungeRoutes = []models.LoungeRoute{} // Empty array on error
 	}
 
-	// Special Assistance service, if the lounge sells it (SCRUM-13)
-	assistance := h.lookUpLoungeAssistance([]models.Lounge{*lounge})
-
 	c.JSON(http.StatusOK, gin.H{
-		"id":                 lounge.ID,
-		"lounge_owner_id":    lounge.LoungeOwnerID,
-		"lounge_name":        lounge.LoungeName,
-		"special_assistance": assistance.of(lounge.ID),
-		"address":            lounge.Address,
-		"contact_phone":      lounge.ContactPhone,
-		"latitude":           lounge.Latitude,
-		"longitude":          lounge.Longitude,
-		"capacity":           lounge.Capacity,
-		"price_1_hour":       lounge.Price1Hour,
-		"price_2_hours":      lounge.Price2Hours,
-		"price_3_hours":      lounge.Price3Hours,
-		"price_until_bus":    lounge.PriceUntilBus,
-		"amenities":          amenities,
-		"images":             images,
-		"routes":             loungeRoutes,
-		"status":             lounge.Status,
-		"is_operational":     lounge.IsOperational,
-		"average_rating":     lounge.AverageRating,
-		"created_at":         lounge.CreatedAt,
-		"updated_at":         lounge.UpdatedAt,
+		"id":              lounge.ID,
+		"lounge_owner_id": lounge.LoungeOwnerID,
+		"lounge_name":     lounge.LoungeName,
+		"address":         lounge.Address,
+		"contact_phone":   lounge.ContactPhone,
+		"latitude":        lounge.Latitude,
+		"longitude":       lounge.Longitude,
+		"capacity":        lounge.Capacity,
+		"price_1_hour":    lounge.Price1Hour,
+		"price_2_hours":   lounge.Price2Hours,
+		"price_3_hours":   lounge.Price3Hours,
+		"price_until_bus": lounge.PriceUntilBus,
+		"amenities":       amenities,
+		"images":          images,
+		"routes":          loungeRoutes,
+		"status":          lounge.Status,
+		"is_operational":  lounge.IsOperational,
+		"average_rating":  lounge.AverageRating,
+		"created_at":      lounge.CreatedAt,
+		"updated_at":      lounge.UpdatedAt,
 	})
 }
 
@@ -740,9 +730,6 @@ func (h *LoungeHandler) GetAllActiveLounges(c *gin.Context) {
 	}
 
 	// ── Step 4: Build response ─────────────────────────────────────────────
-	// Special Assistance service of each lounge, one lookup (SCRUM-13)
-	assistance := h.lookUpLoungeAssistance(lounges)
-
 	response := make([]gin.H, 0, len(lounges))
 	for _, lounge := range lounges {
 		var amenities []string
@@ -760,22 +747,21 @@ func (h *LoungeHandler) GetAllActiveLounges(c *gin.Context) {
 		}
 
 		response = append(response, gin.H{
-			"id":                 lounge.ID,
-			"lounge_name":        lounge.LoungeName,
-			"special_assistance": assistance.of(lounge.ID),
-			"address":            lounge.Address,
-			"latitude":           lounge.Latitude,
-			"longitude":          lounge.Longitude,
-			"capacity":           lounge.Capacity,
-			"price_1_hour":       lounge.Price1Hour,
-			"price_2_hours":      lounge.Price2Hours,
-			"price_3_hours":      lounge.Price3Hours,
-			"price_until_bus":    lounge.PriceUntilBus,
-			"amenities":          amenities,
-			"images":             images,
-			"routes":             loungeRoutes,
-			"average_rating":     lounge.AverageRating,
-			"state":              lounge.State.String,
+			"id":              lounge.ID,
+			"lounge_name":     lounge.LoungeName,
+			"address":         lounge.Address,
+			"latitude":        lounge.Latitude,
+			"longitude":       lounge.Longitude,
+			"capacity":        lounge.Capacity,
+			"price_1_hour":    lounge.Price1Hour,
+			"price_2_hours":   lounge.Price2Hours,
+			"price_3_hours":   lounge.Price3Hours,
+			"price_until_bus": lounge.PriceUntilBus,
+			"amenities":       amenities,
+			"images":          images,
+			"routes":          loungeRoutes,
+			"average_rating":  lounge.AverageRating,
+			"state":           lounge.State.String,
 		})
 	}
 
@@ -841,9 +827,6 @@ func (h *LoungeHandler) GetLoungesByStop(c *gin.Context) {
 	}
 
 	// Build response with parsed JSON fields
-	// Special Assistance service of each lounge, one lookup (SCRUM-13)
-	assistance := h.lookUpLoungeAssistance(lounges)
-
 	response := make([]gin.H, 0)
 	for _, lounge := range lounges {
 		// Parse amenities JSON
@@ -865,26 +848,25 @@ func (h *LoungeHandler) GetLoungesByStop(c *gin.Context) {
 		}
 
 		response = append(response, gin.H{
-			"id":                 lounge.ID,
-			"lounge_owner_id":    lounge.LoungeOwnerID,
-			"lounge_name":        lounge.LoungeName,
-			"special_assistance": assistance.of(lounge.ID),
-			"description":        lounge.Description.String,
-			"address":            lounge.Address,
-			"contact_phone":      lounge.ContactPhone.String,
-			"latitude":           lounge.Latitude.String,
-			"longitude":          lounge.Longitude.String,
-			"capacity":           lounge.Capacity.Int64,
-			"price_1_hour":       lounge.Price1Hour.String,
-			"price_2_hours":      lounge.Price2Hours.String,
-			"price_3_hours":      lounge.Price3Hours.String,
-			"price_until_bus":    lounge.PriceUntilBus.String,
-			"status":             lounge.Status,
-			"is_operational":     lounge.IsOperational,
-			"amenities":          amenities,
-			"images":             images,
-			"average_rating":     lounge.AverageRating.String,
-			"state":              lounge.State.String,
+			"id":              lounge.ID,
+			"lounge_owner_id": lounge.LoungeOwnerID,
+			"lounge_name":     lounge.LoungeName,
+			"description":     lounge.Description.String,
+			"address":         lounge.Address,
+			"contact_phone":   lounge.ContactPhone.String,
+			"latitude":        lounge.Latitude.String,
+			"longitude":       lounge.Longitude.String,
+			"capacity":        lounge.Capacity.Int64,
+			"price_1_hour":    lounge.Price1Hour.String,
+			"price_2_hours":   lounge.Price2Hours.String,
+			"price_3_hours":   lounge.Price3Hours.String,
+			"price_until_bus": lounge.PriceUntilBus.String,
+			"status":          lounge.Status,
+			"is_operational":  lounge.IsOperational,
+			"amenities":       amenities,
+			"images":          images,
+			"average_rating":  lounge.AverageRating.String,
+			"state":           lounge.State.String,
 		})
 	}
 
@@ -942,9 +924,6 @@ func (h *LoungeHandler) GetLoungesByMultipleRoutes(c *gin.Context) {
 	}
 
 	// Build response
-	// Special Assistance service of each lounge, one lookup (SCRUM-13)
-	assistance := h.lookUpLoungeAssistance(lounges)
-
 	response := make([]gin.H, 0, len(lounges))
 	for _, lounge := range lounges {
 		var amenities []string
@@ -962,26 +941,25 @@ func (h *LoungeHandler) GetLoungesByMultipleRoutes(c *gin.Context) {
 			images = []string{}
 		}
 		response = append(response, gin.H{
-			"id":                 lounge.ID,
-			"lounge_owner_id":    lounge.LoungeOwnerID,
-			"lounge_name":        lounge.LoungeName,
-			"special_assistance": assistance.of(lounge.ID),
-			"description":        lounge.Description.String,
-			"address":            lounge.Address,
-			"contact_phone":      lounge.ContactPhone.String,
-			"latitude":           lounge.Latitude.String,
-			"longitude":          lounge.Longitude.String,
-			"capacity":           lounge.Capacity.Int64,
-			"price_1_hour":       lounge.Price1Hour.String,
-			"price_2_hours":      lounge.Price2Hours.String,
-			"price_3_hours":      lounge.Price3Hours.String,
-			"price_until_bus":    lounge.PriceUntilBus.String,
-			"status":             lounge.Status,
-			"is_operational":     lounge.IsOperational,
-			"amenities":          amenities,
-			"images":             images,
-			"average_rating":     lounge.AverageRating.String,
-			"state":              lounge.State.String,
+			"id":              lounge.ID,
+			"lounge_owner_id": lounge.LoungeOwnerID,
+			"lounge_name":     lounge.LoungeName,
+			"description":     lounge.Description.String,
+			"address":         lounge.Address,
+			"contact_phone":   lounge.ContactPhone.String,
+			"latitude":        lounge.Latitude.String,
+			"longitude":       lounge.Longitude.String,
+			"capacity":        lounge.Capacity.Int64,
+			"price_1_hour":    lounge.Price1Hour.String,
+			"price_2_hours":   lounge.Price2Hours.String,
+			"price_3_hours":   lounge.Price3Hours.String,
+			"price_until_bus": lounge.PriceUntilBus.String,
+			"status":          lounge.Status,
+			"is_operational":  lounge.IsOperational,
+			"amenities":       amenities,
+			"images":          images,
+			"average_rating":  lounge.AverageRating.String,
+			"state":           lounge.State.String,
 		})
 	}
 
@@ -1052,9 +1030,6 @@ func (h *LoungeHandler) GetLoungesByRoute(c *gin.Context) {
 	}
 
 	// Build response with parsed JSON fields
-	// Special Assistance service of each lounge, one lookup (SCRUM-13)
-	assistance := h.lookUpLoungeAssistance(lounges)
-
 	response := make([]gin.H, 0)
 	for _, lounge := range lounges {
 		// Parse amenities JSON
@@ -1076,26 +1051,25 @@ func (h *LoungeHandler) GetLoungesByRoute(c *gin.Context) {
 		}
 
 		response = append(response, gin.H{
-			"id":                 lounge.ID,
-			"lounge_owner_id":    lounge.LoungeOwnerID,
-			"lounge_name":        lounge.LoungeName,
-			"special_assistance": assistance.of(lounge.ID),
-			"description":        lounge.Description.String,
-			"address":            lounge.Address,
-			"contact_phone":      lounge.ContactPhone.String,
-			"latitude":           lounge.Latitude.String,
-			"longitude":          lounge.Longitude.String,
-			"capacity":           lounge.Capacity.Int64,
-			"price_1_hour":       lounge.Price1Hour.String,
-			"price_2_hours":      lounge.Price2Hours.String,
-			"price_3_hours":      lounge.Price3Hours.String,
-			"price_until_bus":    lounge.PriceUntilBus.String,
-			"status":             lounge.Status,
-			"is_operational":     lounge.IsOperational,
-			"amenities":          amenities,
-			"images":             images,
-			"average_rating":     lounge.AverageRating.String,
-			"state":              lounge.State.String,
+			"id":              lounge.ID,
+			"lounge_owner_id": lounge.LoungeOwnerID,
+			"lounge_name":     lounge.LoungeName,
+			"description":     lounge.Description.String,
+			"address":         lounge.Address,
+			"contact_phone":   lounge.ContactPhone.String,
+			"latitude":        lounge.Latitude.String,
+			"longitude":       lounge.Longitude.String,
+			"capacity":        lounge.Capacity.Int64,
+			"price_1_hour":    lounge.Price1Hour.String,
+			"price_2_hours":   lounge.Price2Hours.String,
+			"price_3_hours":   lounge.Price3Hours.String,
+			"price_until_bus": lounge.PriceUntilBus.String,
+			"status":          lounge.Status,
+			"is_operational":  lounge.IsOperational,
+			"amenities":       amenities,
+			"images":          images,
+			"average_rating":  lounge.AverageRating.String,
+			"state":           lounge.State.String,
 		})
 	}
 
@@ -1170,9 +1144,6 @@ func (h *LoungeHandler) GetLoungesByRouteNear(c *gin.Context) {
 		return
 	}
 
-	// Special Assistance service of each lounge, one lookup (SCRUM-13)
-	assistance := h.lookUpLoungeAssistance(lounges)
-
 	response := make([]gin.H, 0, len(lounges))
 	for _, lounge := range lounges {
 		var amenities []string
@@ -1190,26 +1161,25 @@ func (h *LoungeHandler) GetLoungesByRouteNear(c *gin.Context) {
 			images = []string{}
 		}
 		response = append(response, gin.H{
-			"id":                 lounge.ID,
-			"lounge_owner_id":    lounge.LoungeOwnerID,
-			"lounge_name":        lounge.LoungeName,
-			"special_assistance": assistance.of(lounge.ID),
-			"description":        lounge.Description.String,
-			"address":            lounge.Address,
-			"contact_phone":      lounge.ContactPhone.String,
-			"latitude":           lounge.Latitude.String,
-			"longitude":          lounge.Longitude.String,
-			"capacity":           lounge.Capacity.Int64,
-			"price_1_hour":       lounge.Price1Hour.String,
-			"price_2_hours":      lounge.Price2Hours.String,
-			"price_3_hours":      lounge.Price3Hours.String,
-			"price_until_bus":    lounge.PriceUntilBus.String,
-			"status":             lounge.Status,
-			"is_operational":     lounge.IsOperational,
-			"amenities":          amenities,
-			"images":             images,
-			"average_rating":     lounge.AverageRating.String,
-			"state":              lounge.State.String,
+			"id":              lounge.ID,
+			"lounge_owner_id": lounge.LoungeOwnerID,
+			"lounge_name":     lounge.LoungeName,
+			"description":     lounge.Description.String,
+			"address":         lounge.Address,
+			"contact_phone":   lounge.ContactPhone.String,
+			"latitude":        lounge.Latitude.String,
+			"longitude":       lounge.Longitude.String,
+			"capacity":        lounge.Capacity.Int64,
+			"price_1_hour":    lounge.Price1Hour.String,
+			"price_2_hours":   lounge.Price2Hours.String,
+			"price_3_hours":   lounge.Price3Hours.String,
+			"price_until_bus": lounge.PriceUntilBus.String,
+			"status":          lounge.Status,
+			"is_operational":  lounge.IsOperational,
+			"amenities":       amenities,
+			"images":          images,
+			"average_rating":  lounge.AverageRating.String,
+			"state":           lounge.State.String,
 		})
 	}
 
@@ -1279,9 +1249,6 @@ func (h *LoungeHandler) GetLoungesNearStop(c *gin.Context) {
 	log.Printf("INFO: Found %d lounges near stop %s", len(lounges), stopID)
 
 	// Build response with parsed JSON fields
-	// Special Assistance service of each lounge, one lookup (SCRUM-13)
-	assistance := h.lookUpLoungeAssistance(lounges)
-
 	response := make([]gin.H, 0)
 	for _, lounge := range lounges {
 		// Parse amenities JSON
@@ -1303,26 +1270,25 @@ func (h *LoungeHandler) GetLoungesNearStop(c *gin.Context) {
 		}
 
 		response = append(response, gin.H{
-			"id":                 lounge.ID,
-			"lounge_owner_id":    lounge.LoungeOwnerID,
-			"lounge_name":        lounge.LoungeName,
-			"special_assistance": assistance.of(lounge.ID),
-			"description":        lounge.Description.String,
-			"address":            lounge.Address,
-			"contact_phone":      lounge.ContactPhone.String,
-			"latitude":           lounge.Latitude.String,
-			"longitude":          lounge.Longitude.String,
-			"capacity":           lounge.Capacity.Int64,
-			"price_1_hour":       lounge.Price1Hour.String,
-			"price_2_hours":      lounge.Price2Hours.String,
-			"price_3_hours":      lounge.Price3Hours.String,
-			"price_until_bus":    lounge.PriceUntilBus.String,
-			"status":             lounge.Status,
-			"is_operational":     lounge.IsOperational,
-			"amenities":          amenities,
-			"images":             images,
-			"average_rating":     lounge.AverageRating.String,
-			"state":              lounge.State.String,
+			"id":              lounge.ID,
+			"lounge_owner_id": lounge.LoungeOwnerID,
+			"lounge_name":     lounge.LoungeName,
+			"description":     lounge.Description.String,
+			"address":         lounge.Address,
+			"contact_phone":   lounge.ContactPhone.String,
+			"latitude":        lounge.Latitude.String,
+			"longitude":       lounge.Longitude.String,
+			"capacity":        lounge.Capacity.Int64,
+			"price_1_hour":    lounge.Price1Hour.String,
+			"price_2_hours":   lounge.Price2Hours.String,
+			"price_3_hours":   lounge.Price3Hours.String,
+			"price_until_bus": lounge.PriceUntilBus.String,
+			"status":          lounge.Status,
+			"is_operational":  lounge.IsOperational,
+			"amenities":       amenities,
+			"images":          images,
+			"average_rating":  lounge.AverageRating.String,
+			"state":           lounge.State.String,
 		})
 	}
 

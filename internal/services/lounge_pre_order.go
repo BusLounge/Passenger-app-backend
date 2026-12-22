@@ -64,6 +64,10 @@ func checkPreOrderProduct(productID string, product *models.LoungeProduct, loung
 		return invalidPreOrder(productID, models.PreOrderProductNotFound,
 			"pre-order product %s for the %s lounge was not found", productID, label)
 	}
+	if product.CategoryID.String() == models.SpecialAssistanceCategoryID {
+		return invalidPreOrder(productID, models.PreOrderAssistanceNotSold,
+			"pre-order product %s (%s) for the %s lounge is special assistance, which lounges list as an amenity and don't sell", productID, product.Name, label)
+	}
 	if product.LoungeID != loungeID {
 		return invalidPreOrder(productID, models.PreOrderOtherLounge,
 			"pre-order product %s is not sold by the %s lounge", productID, label)

@@ -27,19 +27,10 @@ const (
 const AssistanceNotesMaxLength = 300
 
 // SpecialAssistanceCategoryID is the fixed lounge_marketplace_categories ID of the
-// "Special Assistance" category. A lounge's assistance product is a lounge_products
-// row with product_type = 'service' in this category.
+// "Special Assistance" category, once used to sell assistance at lounges. Lounges
+// now only list special assistance as an amenity (information only), so a
+// product in this category can't be pre-ordered.
 const SpecialAssistanceCategoryID = "11111111-1111-1111-1111-111111111105"
-
-// LoungeSpecialAssistance is the special_assistance object on a lounge in the
-// lounge list and details (SCRUM-13): whether the lounge sells the service, the
-// product to pre-order, and its price. ProductID and Price are null when not
-// available.
-type LoungeSpecialAssistance struct {
-	Available bool     `json:"available"`
-	ProductID *string  `json:"product_id"`
-	Price     *float64 `json:"price"`
-}
 
 // AssistanceTypes is the agreed list (kickoff, confirmed on SCRUM-6). It matches
 // the assistance_requests_assistance_type_check constraint.

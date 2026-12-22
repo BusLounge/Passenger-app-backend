@@ -233,7 +233,7 @@ func main() {
 	// Special Assistance: tiers and lounge services, shown on lounges and in
 	// search (SCRUM-13) and charged on drafts (SCRUM-12)
 	assistanceRepo := database.NewAssistanceRepository(sqlxDB.DB)
-	loungeHandler := handlers.NewLoungeHandler(loungeRepository, loungeOwnerRepository, loungeRouteRepository, assistanceRepo)
+	loungeHandler := handlers.NewLoungeHandler(loungeRepository, loungeOwnerRepository, loungeRouteRepository)
 	loungeStaffHandler := handlers.NewLoungeStaffHandler(loungeStaffRepository, loungeRepository, loungeOwnerRepository)
 
 	// Initialize lounge booking system

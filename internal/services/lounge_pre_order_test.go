@@ -16,7 +16,7 @@ func TestCheckPreOrderProduct(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 
 	product := func(mod func(p *models.LoungeProduct)) *models.LoungeProduct {
-		p := &models.LoungeProduct{LoungeID: lounge, Name: "Special Assistance",
+		p := &models.LoungeProduct{LoungeID: lounge, Name: "Tea",
 			IsActive: true, IsAvailable: true, IsPreOrderable: false}
 		if mod != nil {
 			mod(p)
@@ -50,6 +50,16 @@ func TestCheckPreOrderProduct(t *testing.T) {
 		{"another lounge's inactive product", product(func(p *models.LoungeProduct) {
 			p.LoungeID, p.IsActive = otherLounge, false
 		}), models.PreOrderOtherLounge},
+		// Lounges list special assistance as an amenity; it isn't sold.
+		{"old Special Assistance service", product(func(p *models.LoungeProduct) {
+			p.Name = "Special Assistance"
+			p.ProductType = models.LoungeProductTypeService
+			p.CategoryID = uuid.MustParse(models.SpecialAssistanceCategoryID)
+		}), models.PreOrderAssistanceNotSold},
+		{"old Special Assistance service of another lounge", product(func(p *models.LoungeProduct) {
+			p.LoungeID = otherLounge
+			p.CategoryID = uuid.MustParse(models.SpecialAssistanceCategoryID)
+		}), models.PreOrderAssistanceNotSold},
 	}
 
 	for _, tt := range tests {

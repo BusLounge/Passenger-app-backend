@@ -46,7 +46,7 @@ func legJSON(t *testing.T, v interface{}) json.RawMessage {
 
 // testIntent: outbound bus (trip 1 seats A+B, transit bus trip 2 seats C+D),
 // return bus (trip 3 seat R), and a pre-trip lounge for 2 guests with
-// saQty Special Assistance pre-orders.
+// saQty pre-orders of a product from the old Special Assistance category.
 func testIntent(t *testing.T, userID uuid.UUID, saQty int) *models.BookingIntent {
 	t.Helper()
 	outbound := models.BusIntentPayload{
@@ -113,7 +113,6 @@ func (f *fakeIntentStore) UpdateIntentExpired(uuid.UUID) error {
 type fakeDraftStore struct {
 	intent     *models.BookingIntent
 	tiers      map[string]database.TripAssistanceTier
-	saProducts map[string]string
 	replaceErr error
 	saved      []models.AssistanceRequest
 	calls      int
@@ -121,10 +120,6 @@ type fakeDraftStore struct {
 
 func (f *fakeDraftStore) GetActiveTiersForTrips([]string) (map[string]database.TripAssistanceTier, error) {
 	return f.tiers, nil
-}
-
-func (f *fakeDraftStore) GetSpecialAssistanceProducts([]string) (map[string]string, error) {
-	return f.saProducts, nil
 }
 
 func (f *fakeDraftStore) ReplaceDrafts(_ uuid.UUID, _ models.BookingIntentStatus, _ time.Time,
@@ -149,7 +144,6 @@ func newTestAssistanceService(t *testing.T, saQty int) (*AssistanceDraftService,
 			tTrip1: {TripID: tTrip1, PricingPlanID: tPaidTier, Price: 125},
 			tTrip2: {TripID: tTrip2, PricingPlanID: tFreeTier, Price: 0},
 		},
-		saProducts: map[string]string{tSAProduct: tLounge},
 	}
 	logger := logrus.New()
 	logger.SetOutput(io.Discard)
@@ -280,28 +274,31 @@ func TestSaveDrafts_DiscountIsKept(t *testing.T) {
 	assert.Equal(t, 2625.0, resp.TotalAmount)
 }
 
-func TestSaveDrafts_BusAndLoungeTogether(t *testing.T) { // T02
-	svc, intent, store, userID := newTestAssistanceService(t, 2)
+// Lounges list special assistance as an amenity, which is information only.
+func TestSaveDrafts_LoungeDraftsAreRefused(t *testing.T) {
+	svc, intent, store, userID := newTestAssistanceService(t, 0)
 
-	notes := "  Needs a ramp  "
-	ld := loungeDraft("t1", 1)
-	ld.Notes = &notes
+	_, err := svc.SaveDrafts(intent.ID, userID, []models.AssistanceDraftInput{
+		busDraft("t1", "bus_outbound", tTrip1, tSeatA),
+		loungeDraft("t1", 1),
+	})
+	requireAssistErr(t, err, http.StatusUnprocessableEntity, AssistErrLoungeNotOffered)
+	assert.Equal(t, 0, store.calls, "nothing is saved, not even the bus draft")
+}
+
+func TestSaveDrafts_BusDraftsOnABookingWithALounge(t *testing.T) {
+	// A lounge visit needs no drafts, even with a pre-order left in the old
+	// Special Assistance category: the pre-order check refuses that product.
+	svc, intent, store, userID := newTestAssistanceService(t, 1)
+
 	resp, err := svc.SaveDrafts(intent.ID, userID, []models.AssistanceDraftInput{
 		busDraft("t1", "bus_outbound", tTrip1, tSeatA),
-		ld,
-		loungeDraft("t2", 2),
 	})
 	require.NoError(t, err)
-	require.Len(t, resp.Drafts, 3)
+	require.Len(t, store.saved, 1)
+	assert.Equal(t, "bus", store.saved[0].ServiceType)
+	assert.Nil(t, store.saved[0].LoungeID)
 	assert.Equal(t, 125.0, resp.BusAssistanceFare)
-
-	lounge := store.saved[1]
-	assert.Equal(t, "lounge", lounge.ServiceType)
-	assert.Equal(t, tLounge, *lounge.LoungeID)
-	assert.Equal(t, 1, *lounge.LoungeGuestPosition)
-	assert.Equal(t, "Needs a ramp", *lounge.Notes)
-	assert.Nil(t, lounge.PricePaid)
-	assert.Nil(t, lounge.ScheduledTripID)
 }
 
 func TestSaveDrafts_PaymentPending(t *testing.T) {
@@ -438,36 +435,16 @@ func TestSaveDrafts_DraftValidation(t *testing.T) {
 				busDraft("t2", "bus_outbound", tTrip1, tSeatA),
 			}
 		}, AssistErrDuplicateSeat},
-		{"lounge visit not on the intent", 1, func() []models.AssistanceDraftInput {
+		{"lounge draft (assistance is a lounge amenity)", 0, func() []models.AssistanceDraftInput {
+			return []models.AssistanceDraftInput{loungeDraft("t1", 1)}
+		}, AssistErrLoungeNotOffered},
+		{"lounge draft for a visit not on the intent", 0, func() []models.AssistanceDraftInput {
 			d := loungeDraft("t1", 1)
 			d.SegmentKey = "lounge_post_outbound"
 			return []models.AssistanceDraftInput{d}
-		}, AssistErrLoungeNotOnIntent},
-		{"lounge draft without guest position", 1, func() []models.AssistanceDraftInput {
-			d := loungeDraft("t1", 1)
-			d.LoungeGuestPosition = nil
-			return []models.AssistanceDraftInput{d}
-		}, AssistErrInvalidFields},
-		{"guest position past the guest count", 1, func() []models.AssistanceDraftInput {
-			return []models.AssistanceDraftInput{loungeDraft("t1", 3)}
-		}, AssistErrInvalidGuestPosition},
-		{"same traveler twice in a lounge visit (C2)", 2, func() []models.AssistanceDraftInput {
-			return []models.AssistanceDraftInput{loungeDraft("t1", 1), loungeDraft("t1", 2)}
-		}, AssistErrDuplicateTraveler},
-		{"same guest twice", 2, func() []models.AssistanceDraftInput {
-			return []models.AssistanceDraftInput{loungeDraft("t1", 1), loungeDraft("t2", 1)}
-		}, AssistErrDuplicateGuest},
-		{"fewer drafts than assistance pre-orders (T06)", 2, func() []models.AssistanceDraftInput {
-			return []models.AssistanceDraftInput{loungeDraft("t1", 1)}
-		}, AssistErrQuantityMismatch},
-		{"lounge draft with no assistance pre-order (T06)", 0, func() []models.AssistanceDraftInput {
-			return []models.AssistanceDraftInput{loungeDraft("t1", 1)}
-		}, AssistErrQuantityMismatch},
-		{"empty list while assistance is pre-ordered (T06)", 1, func() []models.AssistanceDraftInput {
+		}, AssistErrLoungeNotOffered},
+		{"empty list on a booking with a lounge visit", 1, func() []models.AssistanceDraftInput {
 			return []models.AssistanceDraftInput{}
-		}, AssistErrQuantityMismatch},
-		{"drafts match the pre-order quantity (T06)", 1, func() []models.AssistanceDraftInput {
-			return []models.AssistanceDraftInput{loungeDraft("t1", 2)}
 		}, ""},
 	}
 
@@ -483,14 +460,6 @@ func TestSaveDrafts_DraftValidation(t *testing.T) {
 			assert.Equal(t, 0, store.calls, "nothing may be saved when a draft is rejected")
 		})
 	}
-}
-
-func TestSaveDrafts_AssistanceProductOfAnotherLoungeDoesNotCount(t *testing.T) {
-	svc, intent, store, userID := newTestAssistanceService(t, 1)
-	store.saProducts = map[string]string{tSAProduct: uuid.NewString()}
-
-	_, err := svc.SaveDrafts(intent.ID, userID, []models.AssistanceDraftInput{loungeDraft("t1", 1)})
-	requireAssistErr(t, err, http.StatusUnprocessableEntity, AssistErrQuantityMismatch)
 }
 
 // ----------------------------------------------------------------------------

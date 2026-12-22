@@ -673,6 +673,8 @@ const (
 	PreOrderProductInactive  = "PRODUCT_INACTIVE"
 	PreOrderNotOrderable     = "PRODUCT_NOT_ORDERABLE"
 	PreOrderInvalidQuantity  = "INVALID_QUANTITY"
+	// Lounges list special assistance as an amenity; it isn't sold.
+	PreOrderAssistanceNotSold = "ASSISTANCE_NOT_SOLD"
 )
 
 // InvalidPreOrderError is returned when a lounge pre-order names a product the
