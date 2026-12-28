@@ -56,9 +56,6 @@ type AssistanceDraftInput struct {
 	// Bus drafts only (C1)
 	ScheduledTripID *string `json:"scheduled_trip_id,omitempty"`
 	TripSeatID      *string `json:"trip_seat_id,omitempty"`
-
-	// Lounge drafts only (C1): 1, 2, 3... the guest's position in the lounge visit
-	LoungeGuestPosition *int `json:"lounge_guest_position,omitempty"`
 }
 
 // AssistanceRequest is a row of assistance_requests. The passenger backend writes
@@ -78,8 +75,7 @@ type AssistanceRequest struct {
 	PricingPlanID   *string  `json:"pricing_plan_id,omitempty" db:"pricing_plan_id"`
 
 	// Lounge rows
-	LoungeID            *string `json:"lounge_id,omitempty" db:"lounge_id"`
-	LoungeGuestPosition *int    `json:"lounge_guest_position,omitempty" db:"lounge_guest_position"`
+	LoungeID *string `json:"lounge_id,omitempty" db:"lounge_id"`
 
 	AssistanceType string    `json:"assistance_type" db:"assistance_type"`
 	Notes          *string   `json:"notes,omitempty" db:"notes"`
@@ -117,10 +113,9 @@ type AssistanceRequestDetail struct {
 	SeatNumber      *string `json:"seat_number,omitempty" db:"seat_number"`
 
 	// Lounge
-	LoungeID            *string `json:"lounge_id,omitempty" db:"lounge_id"`
-	LoungeBookingID     *string `json:"lounge_booking_id,omitempty" db:"lounge_booking_id"`
-	LoungeGuestPosition *int    `json:"lounge_guest_position,omitempty" db:"lounge_guest_position"`
-	GuestName           *string `json:"guest_name,omitempty" db:"guest_name"`
+	LoungeID        *string `json:"lounge_id,omitempty" db:"lounge_id"`
+	LoungeBookingID *string `json:"lounge_booking_id,omitempty" db:"lounge_booking_id"`
+	GuestName       *string `json:"guest_name,omitempty" db:"guest_name"`
 
 	History []AssistanceHistoryEntry `json:"history" db:"-"`
 }

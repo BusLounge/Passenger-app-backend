@@ -157,7 +157,6 @@ func newTestAssistanceService(t *testing.T, saQty int) (*AssistanceDraftService,
 }
 
 func strp(s string) *string { return &s }
-func intp(i int) *int       { return &i }
 
 func busDraft(traveler, segment, trip, seat string) models.AssistanceDraftInput {
 	return models.AssistanceDraftInput{
@@ -167,10 +166,10 @@ func busDraft(traveler, segment, trip, seat string) models.AssistanceDraftInput 
 	}
 }
 
-func loungeDraft(traveler string, pos int) models.AssistanceDraftInput {
+func loungeDraft(traveler string) models.AssistanceDraftInput {
 	return models.AssistanceDraftInput{
 		TravelerRef: traveler, SegmentKey: "lounge_pre_outbound", ServiceType: "lounge",
-		AssistanceType: "walking", Consent: true, LoungeGuestPosition: intp(pos),
+		AssistanceType: "walking", Consent: true,
 	}
 }
 
@@ -280,7 +279,7 @@ func TestSaveDrafts_LoungeDraftsAreRefused(t *testing.T) {
 
 	_, err := svc.SaveDrafts(intent.ID, userID, []models.AssistanceDraftInput{
 		busDraft("t1", "bus_outbound", tTrip1, tSeatA),
-		loungeDraft("t1", 1),
+		loungeDraft("t1"),
 	})
 	requireAssistErr(t, err, http.StatusUnprocessableEntity, AssistErrLoungeNotOffered)
 	assert.Equal(t, 0, store.calls, "nothing is saved, not even the bus draft")
@@ -406,11 +405,6 @@ func TestSaveDrafts_DraftValidation(t *testing.T) {
 			d.TripSeatID = nil
 			return []models.AssistanceDraftInput{d}
 		}, AssistErrInvalidFields},
-		{"bus draft with a lounge field", 0, func() []models.AssistanceDraftInput {
-			d := busDraft("t1", "bus_outbound", tTrip1, tSeatA)
-			d.LoungeGuestPosition = intp(1)
-			return []models.AssistanceDraftInput{d}
-		}, AssistErrInvalidFields},
 		{"trip not on the intent", 0, func() []models.AssistanceDraftInput {
 			return []models.AssistanceDraftInput{busDraft("t1", "bus_outbound", uuid.NewString(), tSeatA)}
 		}, AssistErrTripNotOnIntent},
@@ -436,10 +430,10 @@ func TestSaveDrafts_DraftValidation(t *testing.T) {
 			}
 		}, AssistErrDuplicateSeat},
 		{"lounge draft (assistance is a lounge amenity)", 0, func() []models.AssistanceDraftInput {
-			return []models.AssistanceDraftInput{loungeDraft("t1", 1)}
+			return []models.AssistanceDraftInput{loungeDraft("t1")}
 		}, AssistErrLoungeNotOffered},
 		{"lounge draft for a visit not on the intent", 0, func() []models.AssistanceDraftInput {
-			d := loungeDraft("t1", 1)
+			d := loungeDraft("t1")
 			d.SegmentKey = "lounge_post_outbound"
 			return []models.AssistanceDraftInput{d}
 		}, AssistErrLoungeNotOffered},

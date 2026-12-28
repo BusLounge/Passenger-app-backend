@@ -85,12 +85,12 @@ func TestSaveAssistanceDrafts_Handler(t *testing.T) {
 		body := `[{"traveler_ref":"t1","segment_key":"bus_outbound","service_type":"bus","assistance_type":"wheelchair",
 		           "consent":true,"scheduled_trip_id":"trip","trip_seat_id":"seat"},
 		          {"traveler_ref":"t2","segment_key":"lounge_pre_outbound","service_type":"lounge","assistance_type":"walking",
-		           "consent":true,"lounge_guest_position":2,"notes":"ramp"}]`
+		           "consent":true,"notes":"ramp"}]`
 		w := doAssistanceRequest(t, saver, id, body, true)
 		require.Equal(t, http.StatusOK, w.Code)
 		require.Len(t, saver.got, 2)
 		assert.Equal(t, "seat", *saver.got[0].TripSeatID)
-		assert.Equal(t, 2, *saver.got[1].LoungeGuestPosition)
+		assert.Equal(t, "lounge", saver.got[1].ServiceType)
 		assert.Equal(t, "ramp", *saver.got[1].Notes)
 
 		var resp map[string]interface{}

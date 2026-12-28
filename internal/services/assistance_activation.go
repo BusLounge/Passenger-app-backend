@@ -4,7 +4,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/smarttransit/sms-auth-backend/internal/database"
-	"github.com/smarttransit/sms-auth-backend/internal/models"
 )
 
 // ============================================================================
@@ -12,38 +11,19 @@ import (
 //
 // Drafts only become requests staff see once the booking is paid. When
 // ConfirmBooking has created the bookings, each draft is linked to its booked
-// seat or lounge guest and set to 'requested', in the same transaction that
-// marks the intent confirmed: if that fails, neither happens.
+// seat and set to 'requested', in the same transaction that marks the intent
+// confirmed: if that fails, neither happens.
 // ============================================================================
 
 // draftActivator activates an intent's drafts and confirms the intent together.
 type draftActivator interface {
-	ActivateDraftsAndConfirmIntent(intentID, bookingID uuid.UUID, lounges []database.ConfirmedLoungeBooking) (database.DraftActivation, error)
-}
-
-// confirmedLounge records a lounge booking created for one lounge visit, with
-// its guests in the order the passenger listed them (guest position 1 first).
-func confirmedLounge(segment models.BookingIntentLegType, booking *models.LoungeBooking) database.ConfirmedLoungeBooking {
-	guestIDs := make([]uuid.UUID, len(booking.Guests))
-	for i, g := range booking.Guests {
-		guestIDs[i] = g.ID
-	}
-	return database.ConfirmedLoungeBooking{
-		SegmentKey:      string(segment),
-		LoungeBookingID: booking.ID,
-		GuestIDs:        guestIDs,
-	}
+	ActivateDraftsAndConfirmIntent(intentID, bookingID uuid.UUID) (database.DraftActivation, error)
 }
 
 // confirmIntentWithAssistance marks the intent confirmed and, in the same
 // transaction, activates its assistance drafts. masterBookingID is the booking
-// just created; lounges are the lounge bookings just created (a lounge visit
-// whose booking failed is left out, so its drafts expire).
-func (s *BookingOrchestratorService) confirmIntentWithAssistance(
-	intentID uuid.UUID,
-	masterBookingID *uuid.UUID,
-	lounges []database.ConfirmedLoungeBooking,
-) error {
+// just created.
+func (s *BookingOrchestratorService) confirmIntentWithAssistance(intentID uuid.UUID, masterBookingID *uuid.UUID) error {
 	if s.assistanceActivator == nil {
 		return s.intentRepo.UpdateIntentConfirmed(intentID)
 	}
@@ -52,7 +32,7 @@ func (s *BookingOrchestratorService) confirmIntentWithAssistance(
 	if masterBookingID != nil {
 		bookingID = *masterBookingID
 	}
-	result, err := s.assistanceActivator.ActivateDraftsAndConfirmIntent(intentID, bookingID, lounges)
+	result, err := s.assistanceActivator.ActivateDraftsAndConfirmIntent(intentID, bookingID)
 	if err != nil {
 		return err
 	}

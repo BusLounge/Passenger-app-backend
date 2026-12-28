@@ -314,9 +314,6 @@ func buildAssistanceDrafts(
 
 		switch in.ServiceType {
 		case models.AssistanceServiceBus:
-			if in.LoungeGuestPosition != nil {
-				return nil, 0, draftErr(i, AssistErrInvalidFields, "lounge_guest_position is not allowed on a bus draft")
-			}
 			tripID := strings.TrimSpace(deref(in.ScheduledTripID))
 			seatID := strings.TrimSpace(deref(in.TripSeatID))
 			if tripID == "" || seatID == "" {

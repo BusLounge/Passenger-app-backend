@@ -128,19 +128,19 @@ func (r *AssistanceRepository) ReplaceDrafts(
 		INSERT INTO assistance_requests (
 			id, user_id, traveler_ref, booking_intent_id, segment_key, service_type,
 			scheduled_trip_id, trip_seat_id, price_paid, pricing_plan_id,
-			lounge_id, lounge_guest_position,
+			lounge_id,
 			assistance_type, notes, status, consent_given_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6,
 			$7, $8, $9, $10,
-			$11, $12,
-			$13, $14, $15, $16
+			$11,
+			$12, $13, $14, $15
 		)`
 	for _, d := range drafts {
 		_, err := tx.Exec(insert,
 			d.ID, d.UserID, d.TravelerRef, d.BookingIntentID, d.SegmentKey, d.ServiceType,
 			d.ScheduledTripID, d.TripSeatID, d.PricePaid, d.PricingPlanID,
-			d.LoungeID, d.LoungeGuestPosition,
+			d.LoungeID,
 			d.AssistanceType, d.Notes, d.Status, d.ConsentGivenAt,
 		)
 		if err != nil {
@@ -166,16 +166,6 @@ func (r *AssistanceRepository) ReplaceDrafts(
 // ACTIVATING DRAFTS ON CONFIRMATION (SCRUM-14)
 // ============================================================================
 
-// ConfirmedLoungeBooking is a lounge booking ConfirmBooking has just created
-// for one lounge visit of the intent: the visit's segment key, the booking,
-// and its guests in the order the passenger listed them (guest position 1 is
-// GuestIDs[0]).
-type ConfirmedLoungeBooking struct {
-	SegmentKey      string
-	LoungeBookingID uuid.UUID
-	GuestIDs        []uuid.UUID
-}
-
 // DraftActivation counts what ActivateDraftsAndConfirmIntent did.
 type DraftActivation struct {
 	Activated int // drafts now 'requested'
@@ -183,7 +173,7 @@ type DraftActivation struct {
 }
 
 // draftExpiredOnConfirmNote is the history note on a draft expired at
-// confirmation because its seat or lounge booking wasn't created.
+// confirmation because its seat wasn't booked.
 const draftExpiredOnConfirmNote = "The booking for this part of the trip could not be created"
 
 // ActivateDraftsAndConfirmIntent turns the intent's assistance drafts into
@@ -192,19 +182,15 @@ const draftExpiredOnConfirmNote = "The booking for this part of the trip could n
 //
 //   - A bus draft is linked to the bus_booking_seats row booked for its trip
 //     seat under bookingID.
-//   - A lounge draft is linked to the lounge booking of its segment and to the
-//     guest at its position.
-//   - A draft that can't be linked (its lounge booking failed, or its seat
-//     wasn't booked) is expired instead.
+//   - A draft that can't be linked (its seat wasn't booked) is expired instead.
+//     Lounge drafts are never created (lounge assistance is an amenity), and
+//     with no guest position (SCRUM-36) one couldn't be matched to a guest.
 //
 // Each changed request gets its first history row (from 'draft', role system).
 // The price saved on a bus draft is kept. Only rows still in 'draft' are
 // touched, so running it again changes nothing. bookingID is the master
 // booking; with uuid.Nil every draft is expired.
-func (r *AssistanceRepository) ActivateDraftsAndConfirmIntent(
-	intentID, bookingID uuid.UUID,
-	lounges []ConfirmedLoungeBooking,
-) (DraftActivation, error) {
+func (r *AssistanceRepository) ActivateDraftsAndConfirmIntent(intentID, bookingID uuid.UUID) (DraftActivation, error) {
 	var result DraftActivation
 
 	tx, err := r.db.Beginx()
@@ -242,37 +228,6 @@ func (r *AssistanceRepository) ActivateDraftsAndConfirmIntent(
 			return result, fmt.Errorf("failed to activate bus drafts: %w", err)
 		}
 		activated = append(activated, bus...)
-
-		// Lounge: one row per (segment, guest position) that has a booking.
-		var segs, bookings, guests []string
-		var positions []int64
-		for _, l := range lounges {
-			for i, guestID := range l.GuestIDs {
-				segs = append(segs, l.SegmentKey)
-				bookings = append(bookings, l.LoungeBookingID.String())
-				positions = append(positions, int64(i+1))
-				guests = append(guests, guestID.String())
-			}
-		}
-		if len(segs) > 0 {
-			var lounge []string
-			if err := tx.Select(&lounge, `
-				UPDATE assistance_requests ar
-				   SET status = 'requested', booking_id = $2,
-				       lounge_booking_id = m.lounge_booking_id, lounge_booking_guest_id = m.guest_id
-				  FROM unnest($3::text[], $4::uuid[], $5::int[], $6::uuid[])
-				       AS m(segment_key, lounge_booking_id, position, guest_id)
-				 WHERE ar.booking_intent_id = $1
-				   AND ar.status = 'draft'
-				   AND ar.service_type = 'lounge'
-				   AND ar.segment_key = m.segment_key
-				   AND ar.lounge_guest_position = m.position
-				RETURNING ar.id::text`,
-				intentID, bookingID, pq.Array(segs), pq.Array(bookings), pq.Array(positions), pq.Array(guests)); err != nil {
-				return result, fmt.Errorf("failed to activate lounge drafts: %w", err)
-			}
-			activated = append(activated, lounge...)
-		}
 	}
 
 	// Whatever is still a draft has nothing to link to and never will.
@@ -334,7 +289,7 @@ func (r *AssistanceRepository) GetRequestsForBooking(bookingID, bookingIntentID 
 		SELECT ar.id::text, ar.service_type, ar.segment_key, ar.traveler_ref, ar.assistance_type,
 		       ar.notes, ar.status, ar.price_paid::float8 AS price_paid, ar.created_at,
 		       ar.scheduled_trip_id::text, ar.trip_seat_id::text, ts.seat_number,
-		       ar.lounge_id::text, ar.lounge_booking_id::text, ar.lounge_guest_position, lbg.guest_name
+		       ar.lounge_id::text, ar.lounge_booking_id::text, lbg.guest_name
 		  FROM assistance_requests ar
 		  LEFT JOIN trip_seats ts             ON ts.id  = ar.trip_seat_id
 		  LEFT JOIN lounge_booking_guests lbg ON lbg.id = ar.lounge_booking_guest_id
