@@ -1,11 +1,11 @@
-# Backend CI: runs on every pull request and on pushes to main.
+# Backend CI: runs on every pull request and on pushes to Development_Branch.
 # Run the same checks locally with `make ci`.
 name: backend-ci
 
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [Development_Branch]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -39,7 +39,7 @@ jobs:
         run: go build ./...
 
       - name: Unit tests (race detector + coverage)
-        run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
+        run: go test -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
 
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -1

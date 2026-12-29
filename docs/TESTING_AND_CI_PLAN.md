@@ -46,7 +46,7 @@ flowchart LR
 Principles:
 
 - **Use a real database instead of mocks.** The code has few interfaces, and most bugs are in SQL and transactions anyway. A real Postgres loaded from the schema catches far more than `sqlmock`, which also breaks every time a query changes. That's what happened to the 9 user-repository tests removed in Phase 0. Keep `sqlmock` only where it's already used and working (`internal/services` OTP tests).
-- **Fake only what is outside our control:** Dialog SMS, PayHere, Payable, OneSignal, Magiya and Open-Meteo. Use `httptest.Server` fakes, the same way `internal/services/magiya_service_test.go` does.
+- **Fake only what is outside our control:** Dialog SMS, PayHere, Payable, OneSignal, Magiya and Open-Meteo. Use `httptest.Server` fakes, the same way `test/search/magiya_service_test.go` does.
 - **Test by risk.** Money and login come first: auth/OTP, booking intent → payment → confirm, wallet and webhooks. Admin and bus-owner CRUD comes last.
 - **A test for every bug fix.** Each bug fixed from now on gets a test that fails before the fix.
 - **Coverage only goes up.** The floor is today's number (2.5%). A pull request may not lower it. There's no arbitrary target.
@@ -63,7 +63,7 @@ Principles:
 | `gofmt -w` the whole repo (62 files, whitespace only) | ✅ done (commit separately, see below) |
 | `.github/workflows/ci.yml`: gofmt check, `go vet`, `go build`, `go test -race` with coverage | ✅ done |
 | `make ci` runs the same checks locally | ✅ done |
-| Protect `main` on GitHub: pull requests only, `backend-ci` must pass, branch up to date | ⏳ repo admin (GitHub → Settings → Branches) |
+| Protect `Development_Branch` on GitHub: pull requests only, `backend-ci` must pass, branch up to date | ⏳ repo admin (GitHub → Settings → Branches) |
 | Try loading the test database (§4.1) | ⏳ needs Docker running + Supabase CLI installed |
 
 **Commit Phase 0 as two commits** so the formatting doesn't hide the real changes:
@@ -239,24 +239,24 @@ Add to `.github/workflows/ci.yml` once 4.1 works:
 flowchart LR
     PR["Pull request"] --> CI{"backend-ci green?"}
     CI -- no --> Fix["Fix and push"] --> CI
-    CI -- yes --> Review["Review"] --> Main["Merge to main"]
-    Main --> CI2{"CI on main green?"}
+    CI -- yes --> Review["Review"] --> Main["Merge to Development_Branch"]
+    Main --> CI2{"CI on Development_Branch green?"}
     CI2 -- yes --> Render["Render deploys<br/>(autoDeployTrigger: checksPass)"]
     Render --> Smoke["Smoke job: wait for /health to show<br/>the new commit, then run smoke tests"]
     Smoke -- fail --> Alert["Alert + roll back in Render"]
 ```
 
 - **Deploy only after checks pass.** In `render.yaml`, replace `autoDeploy: true` with `autoDeployTrigger: checksPass`. Check the current field name in Render's Blueprint docs before changing it. Render then deploys only commits whose GitHub checks passed.
-- **Production deploys from `main`.** Day-to-day work happens on feature branches merged through pull requests, not by pushing to the branch Render deploys (currently `Bimsara_Working_Branch`).
+- **Deploys come from `Development_Branch`, not `main`.** Day-to-day work happens on feature branches merged through pull requests, not by pushing to the branch Render deploys (currently `Bimsara_Working_Branch`).
 - **Staging environment:** a second Render service plus a second Supabase project loaded from the same schema. Settings:
   - `SMS_MODE=dev`
   - PayHere/Payable sandbox
   - Magiya stage
 
   Real users' data is never used for testing.
-- **Smoke tests after each deploy:** a GitHub Action on `main`
+- **Smoke tests after each deploy:** a GitHub Action on `Development_Branch`
   1. polls `/health` until it reports the new commit (needs refactor 4.3‑4);
-  2. runs `scripts/smoke.sh`, built from `test_search_api.sh`, which checks `/health`, `/api/v1/search/health`, a search request and an unauthenticated call to a protected route (expecting 401);
+  2. runs `scripts/smoke.sh`, built from `test/scripts/test_search_api.sh`, which checks `/health`, `/api/v1/search/health`, a search request and an unauthenticated call to a protected route (expecting 401);
   3. against staging only, adds `send-otp` → `verify-otp` using the dev-mode code.
 
   On failure: notify (GitHub, email or Slack) and roll back in Render (one click to the previous deploy). Secrets needed: `STAGING_BASE_URL`, `PROD_BASE_URL`.
@@ -266,7 +266,7 @@ flowchart LR
 
 ## 7. Conventions
 
-- **File layout:** `foo.go` → `foo_test.go` in the same package. Integration and API tests use `//go:build integration` and live next to the code they cover.
+- **File layout:** all tests live under `test/`, in one folder per feature (`auth`, `sms`, `assistance`, `booking`, `lounge`, `payment`, `search`, `trips`, `utils`). They are outside the packages they test, so private code they need is exposed in that package's `testing_hooks.go` (names end in `ForTest`, for tests only). Integration and API tests use `//go:build integration`. Coverage needs `-coverpkg=./...` (`make ci` and `make test-coverage` set it).
 - **Test names:** `Test<Unit>_<Scenario>` (e.g. `TestConfirmBooking_CalledTwiceIsIdempotent`). Use table-driven tests for input variations.
 - **No sleeps for timing.** Use client timeouts on fakes, or set timestamps (e.g. `expires_at`) directly in the DB.
 - **No real network.** Unit tests must pass offline.
@@ -293,6 +293,6 @@ Each milestone is useful on its own. CI protects whatever has been written so fa
 ## 9. Open decisions
 
 1. **Test DB approach:** Supabase CLI or a stripped schema with plain Postgres. Decide after the trial.
-2. **Branch model:** `main` plus short-lived feature branches (recommended), or keep long-lived personal working branches.
+2. **Branch model:** decided: `Development_Branch` is the CI/CD branch; work reaches it through pull requests. Still open: short-lived feature branches (recommended) or long-lived personal working branches.
 3. **Staging cost:** a second Render service and Supabase project. The free tiers may be enough for staging.
 4. **Coverage reporting:** CI log only, or a service such as Codecov for pull request comments.
