@@ -38,7 +38,8 @@ func NewTripGeneratorService(
 // GenerateTripsForSchedule generates scheduled trips for a given schedule and date range
 func (s *TripGeneratorService) GenerateTripsForSchedule(schedule *models.TripSchedule, startDate, endDate time.Time) (int, error) {
 	generated := 0
-	currentDate := startDate
+	currentDate := models.CalendarDay(startDate)
+	endDate = models.CalendarDay(endDate)
 
 	fmt.Printf(">>> GenerateTripsForSchedule: Schedule %s from %s to %s\n",
 		schedule.ID, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))

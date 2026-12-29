@@ -22,16 +22,18 @@ func (r *TransportBookingRepository) CreateTransportBooking(booking *models.Tran
 			booking_id, user_id, lounge_id, pickup_location_id,
 			vehicle_type, vehicle_quantity, transport_price, transport_date, transport_time,
 			estimated_duration_minutes, status, payment_status,
-			cancellation_reason, refund_status, refund_amount, lounge_transport_type
+			booking_reference, payment_reference, lounge_transport_type,
+			cancellation_reason, refund_status, refund_amount
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
 		) RETURNING id, created_at, updated_at`
 
 	err := r.db.QueryRowx(query,
 		nullableUUID(booking.BookingID), booking.UserID, nullableUUID(booking.LoungeID), nullableUUID(booking.PickupLocationID),
 		booking.VehicleType, booking.VehicleQuantity, booking.TransportPrice, booking.TransportDate, booking.TransportTime,
 		booking.EstimatedDurationMinutes, booking.Status, booking.PaymentStatus,
-		booking.CancellationReason, booking.RefundStatus, booking.RefundAmount, booking.LoungeTransportType,
+		booking.BookingReference, booking.PaymentReference, booking.LoungeTransportType,
+		booking.CancellationReason, booking.RefundStatus, booking.RefundAmount,
 	).Scan(&booking.ID, &booking.CreatedAt, &booking.UpdatedAt)
 
 	if err != nil {
@@ -48,8 +50,8 @@ func (r *TransportBookingRepository) GetTransportBookingsByUserID(userID string,
 			tb.id, tb.booking_id, tb.user_id, tb.lounge_id, tb.pickup_location_id,
 			tb.vehicle_type, tb.vehicle_quantity, tb.transport_price, tb.transport_date, tb.transport_time,
 			tb.estimated_duration_minutes, tb.status, tb.payment_status,
+			tb.booking_reference, tb.payment_reference, tb.lounge_transport_type,
 			tb.cancellation_reason, tb.refund_status, tb.refund_amount, tb.created_at, tb.updated_at,
-			tb.lounge_transport_type,
 			l.lounge_name, ptl.location as pickup_location_name
 		FROM transport_bookings tb
 		LEFT JOIN lounges l ON tb.lounge_id = l.id
@@ -71,8 +73,8 @@ func (r *TransportBookingRepository) GetTransportBookingByID(bookingID string) (
 			tb.id, tb.booking_id, tb.user_id, tb.lounge_id, tb.pickup_location_id,
 			tb.vehicle_type, tb.vehicle_quantity, tb.transport_price, tb.transport_date, tb.transport_time,
 			tb.estimated_duration_minutes, tb.status, tb.payment_status,
+			tb.booking_reference, tb.payment_reference, tb.lounge_transport_type,
 			tb.cancellation_reason, tb.refund_status, tb.refund_amount, tb.created_at, tb.updated_at,
-			tb.lounge_transport_type,
 			l.lounge_name, ptl.location as pickup_location_name
 		FROM transport_bookings tb
 		LEFT JOIN lounges l ON tb.lounge_id = l.id
@@ -95,13 +97,16 @@ func (r *TransportBookingRepository) GetTransportBookingsByBookingID(masterBooki
 			tb.id, tb.booking_id, tb.user_id, tb.lounge_id, tb.pickup_location_id,
 			tb.vehicle_type, tb.vehicle_quantity, tb.transport_price, tb.transport_date, tb.transport_time,
 			tb.estimated_duration_minutes, tb.status, tb.payment_status,
+			tb.booking_reference, tb.payment_reference, tb.lounge_transport_type,
 			tb.cancellation_reason, tb.refund_status, tb.refund_amount, tb.created_at, tb.updated_at,
-			tb.lounge_transport_type,
 			l.lounge_name, ptl.location as pickup_location_name
 		FROM transport_bookings tb
 		LEFT JOIN lounges l ON tb.lounge_id = l.id
 		LEFT JOIN lounge_transport_locations ptl ON tb.pickup_location_id = ptl.id
-		WHERE tb.booking_id = $1`
+		WHERE tb.booking_id = $1
+		   OR tb.booking_id IN (SELECT id FROM lounge_bookings WHERE master_booking_id = $1)
+		   OR tb.lounge_id IN (SELECT id FROM lounge_bookings WHERE master_booking_id = $1)
+		   OR tb.lounge_id IN (SELECT lounge_id FROM lounge_bookings WHERE master_booking_id = $1)`
 
 	err := r.db.Select(&bookings, query, masterBookingID)
 	return bookings, err
@@ -113,4 +118,30 @@ func (r *TransportBookingRepository) GenerateTransportBookingReference() (string
 	// Reusing the same strategy as lounge bookings
 	id := time.Now().UnixNano()
 	return fmt.Sprintf("TRP-%X", id)[0:10], nil // Simplified
+}
+
+// ConfirmTransportPayment confirms a transport booking by ID
+func (r *TransportBookingRepository) ConfirmTransportPayment(transportID string, paymentRef string) error {
+	query := `
+		UPDATE transport_bookings
+		SET status = 'confirmed',
+		    payment_status = 'paid',
+		    payment_reference = COALESCE(NULLIF($1, ''), payment_reference),
+		    updated_at = NOW()
+		WHERE id = $2`
+	_, err := r.db.Exec(query, paymentRef, transportID)
+	return err
+}
+
+// ConfirmTransportPaymentByRef confirms a transport booking by booking_reference (invoice ID)
+func (r *TransportBookingRepository) ConfirmTransportPaymentByRef(reference string, paymentRef string) error {
+	query := `
+		UPDATE transport_bookings
+		SET status = 'confirmed',
+		    payment_status = 'paid',
+		    payment_reference = COALESCE(NULLIF($1, ''), payment_reference),
+		    updated_at = NOW()
+		WHERE booking_reference = $2`
+	_, err := r.db.Exec(query, paymentRef, reference)
+	return err
 }

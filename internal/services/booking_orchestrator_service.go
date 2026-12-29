@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/smarttransit/sms-auth-backend/internal/database"
 	"github.com/smarttransit/sms-auth-backend/internal/models"
+	"github.com/smarttransit/sms-auth-backend/pkg/sms"
 )
 
 // BookingOrchestratorConfig holds configuration for the orchestrator
@@ -38,9 +42,15 @@ type BookingOrchestratorService struct {
 	appBookingRepo       *database.AppBookingRepository
 	loungeBookingRepo    *database.LoungeBookingRepository
 	loungeRepo           *database.LoungeRepository
+	loungePricing        loungePricingStore // lounge, lounge price and products, for pricing a lounge
+	assistanceActivator  draftActivator     // assistance drafts activated on confirmation (SCRUM-14)
 	busOwnerRouteRepo    *database.BusOwnerRouteRepository
 	transportBookingRepo *database.TransportBookingRepository
+	passengerRepo        *database.PassengerRepository
+	transactionRepo      database.TransactionRepository
 	payableService       *PAYableService
+	walletService        *WalletService
+	smsGateway           sms.SMSGateway
 	config               BookingOrchestratorConfig
 	logger               *logrus.Logger
 }
@@ -55,23 +65,51 @@ func NewBookingOrchestratorService(
 	loungeRepo *database.LoungeRepository,
 	busOwnerRouteRepo *database.BusOwnerRouteRepository,
 	transportBookingRepo *database.TransportBookingRepository,
+	passengerRepo *database.PassengerRepository,
+	transactionRepo database.TransactionRepository,
+	assistanceRepo *database.AssistanceRepository,
 	payableService *PAYableService,
+	walletService *WalletService,
+	smsGateway sms.SMSGateway,
 	config BookingOrchestratorConfig,
 	logger *logrus.Logger,
 ) *BookingOrchestratorService {
-	return &BookingOrchestratorService{
+	svc := &BookingOrchestratorService{
 		intentRepo:           intentRepo,
 		tripSeatRepo:         tripSeatRepo,
 		scheduledTripRepo:    scheduledTripRepo,
 		appBookingRepo:       appBookingRepo,
 		loungeBookingRepo:    loungeBookingRepo,
 		loungeRepo:           loungeRepo,
+		loungePricing:        loungePricingRepos{lounges: loungeRepo, bookings: loungeBookingRepo},
 		busOwnerRouteRepo:    busOwnerRouteRepo,
 		transportBookingRepo: transportBookingRepo,
+		passengerRepo:        passengerRepo,
+		transactionRepo:      transactionRepo,
 		payableService:       payableService,
+		walletService:        walletService,
+		smsGateway:           smsGateway,
 		config:               config,
 		logger:               logger,
 	}
+	if assistanceRepo != nil { // a nil pointer in the interface would not compare as nil
+		svc.assistanceActivator = assistanceRepo
+	}
+	return svc
+}
+
+// getLoyaltyTierAndDiscount calculates tier name and bus fare discount percentage based on points
+func getLoyaltyTierAndDiscount(points int) (string, float64) {
+	if points >= 500 {
+		return "Platinum", 15.0
+	} else if points >= 400 {
+		return "Gold", 10.0
+	} else if points >= 200 {
+		return "Silver", 5.0
+	} else if points >= 100 {
+		return "Bronze", 2.0
+	}
+	return "Blue", 0.0
 }
 
 // ============================================================================
@@ -108,10 +146,61 @@ func (s *BookingOrchestratorService) CreateIntent(
 		IntentType:     req.IntentType,
 		Status:         models.IntentStatusHeld,
 		Currency:       s.config.DefaultCurrency,
-		PaymentGateway: "payable",
 		ExpiresAt:      expiresAt,
 		IdempotencyKey: req.IdempotencyKey,
 	}
+
+	// Fetch user details for defaults if missing
+	userEmail, userGender, err := s.passengerRepo.GetUserEmailAndGender(userID)
+	if err != nil {
+		s.logger.WithError(err).Warn("Failed to fetch user email and gender for defaults")
+	}
+
+	// Capture passenger details from request if provided
+	if req.Bus != nil {
+		pName := req.Bus.PassengerName
+		pPhone := req.Bus.PassengerPhone
+		intent.PassengerName = &pName
+		intent.PassengerPhone = &pPhone
+
+		// Set defaults for email and gender if not provided
+		if req.Bus.PassengerEmail == nil || *req.Bus.PassengerEmail == "" {
+			req.Bus.PassengerEmail = userEmail
+		}
+		for i := range req.Bus.Seats {
+			if req.Bus.Seats[i].PassengerGender == nil || *req.Bus.Seats[i].PassengerGender == "" {
+				req.Bus.Seats[i].PassengerGender = userGender
+			}
+		}
+
+		if req.ReturnBus != nil {
+			if req.ReturnBus.PassengerEmail == nil || *req.ReturnBus.PassengerEmail == "" {
+				req.ReturnBus.PassengerEmail = userEmail
+			}
+			for i := range req.ReturnBus.Seats {
+				if req.ReturnBus.Seats[i].PassengerGender == nil || *req.ReturnBus.Seats[i].PassengerGender == "" {
+					req.ReturnBus.Seats[i].PassengerGender = userGender
+				}
+			}
+		}
+
+		for legIdx := range req.Bus.Legs {
+			for i := range req.Bus.Legs[legIdx].Seats {
+				if req.Bus.Legs[legIdx].Seats[i].PassengerGender == nil || *req.Bus.Legs[legIdx].Seats[i].PassengerGender == "" {
+					req.Bus.Legs[legIdx].Seats[i].PassengerGender = userGender
+				}
+			}
+		}
+	} else if req.PreTripLounge != nil && len(req.PreTripLounge.Guests) > 0 {
+		gName := req.PreTripLounge.Guests[0].GuestName
+		gPhone := req.PreTripLounge.Guests[0].GuestPhone
+		intent.PassengerName = &gName
+		intent.PassengerPhone = gPhone
+	}
+
+	// Initialize Legs array
+	intent.Legs = make([]models.BookingIntentLeg, 0)
+	var seq int = 1
 
 	// 4. Process bus intent (if present)
 	var totalBusFare float64
@@ -121,7 +210,17 @@ func (s *BookingOrchestratorService) CreateIntent(
 		if err != nil {
 			return nil, err
 		}
-		intent.BusIntent = busPayload
+
+		busJson, _ := json.Marshal(busPayload)
+		intent.Legs = append(intent.Legs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeBusOutbound,
+			LegIntent:       busJson,
+			Fare:            busFare,
+			SequenceOrder:   seq,
+		})
+		seq++
 		totalBusFare += busFare
 
 		if req.ReturnBus != nil {
@@ -129,14 +228,25 @@ func (s *BookingOrchestratorService) CreateIntent(
 			if err != nil {
 				return nil, err
 			}
-			intent.BusIntent.ReturnTrip = returnBusPayload
+			retJson, _ := json.Marshal(returnBusPayload)
+			intent.Legs = append(intent.Legs, models.BookingIntentLeg{
+				ID:              uuid.New(),
+				BookingIntentID: intent.ID,
+				LegType:         models.LegTypeBusReturn,
+				LegIntent:       retJson,
+				Fare:            retFare,
+				SequenceOrder:   seq,
+			})
+			seq++
 			returnBusFare = retFare
 			totalBusFare += retFare
 		}
-		intent.BusFare = totalBusFare
 	}
 
+	var preLoungeFare float64
 	var returnPreLoungeFare float64
+	var transitLoungeFare float64
+	var postLoungeFare float64
 	var returnPostLoungeFare float64
 
 	// 5. Process pre-trip lounge intent (if present)
@@ -145,19 +255,35 @@ func (s *BookingOrchestratorService) CreateIntent(
 		if err != nil {
 			return nil, err
 		}
-		
-		if req.ReturnPreTripLounge != nil {
-			returnPreLoungePayload, returnFare, err := s.processLoungeIntent(req.ReturnPreTripLounge, intent.ID, expiresAt, "return_pre_trip")
-			if err != nil {
-				return nil, err
-			}
-			loungePayload.ReturnLounge = returnPreLoungePayload
-			returnPreLoungeFare = returnFare
-			loungeFare += returnFare
+		loungeJson, _ := json.Marshal(loungePayload)
+		intent.Legs = append(intent.Legs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePreOutbound,
+			LegIntent:       loungeJson,
+			Fare:            loungeFare,
+			SequenceOrder:   seq,
+		})
+		seq++
+		preLoungeFare = loungeFare
+	}
+
+	if req.ReturnPreTripLounge != nil {
+		returnPreLoungePayload, returnFare, err := s.processLoungeIntent(req.ReturnPreTripLounge, intent.ID, expiresAt, "return_pre_trip")
+		if err != nil {
+			return nil, err
 		}
-		
-		intent.PreTripLoungeIntent = loungePayload
-		intent.PreLoungeFare = loungeFare
+		retLoungeJson, _ := json.Marshal(returnPreLoungePayload)
+		intent.Legs = append(intent.Legs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePreReturn,
+			LegIntent:       retLoungeJson,
+			Fare:            returnFare,
+			SequenceOrder:   seq,
+		})
+		seq++
+		returnPreLoungeFare = returnFare
 	}
 
 	// 6. Process transit lounge intent (if present)
@@ -166,8 +292,17 @@ func (s *BookingOrchestratorService) CreateIntent(
 		if err != nil {
 			return nil, err
 		}
-		intent.TransitLoungeIntent = loungePayload
-		intent.TransitLoungeFare = loungeFare
+		transitJson, _ := json.Marshal(loungePayload)
+		intent.Legs = append(intent.Legs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeTransitLounge,
+			LegIntent:       transitJson,
+			Fare:            loungeFare,
+			SequenceOrder:   seq,
+		})
+		seq++
+		transitLoungeFare = loungeFare
 	}
 
 	// 7. Process post-trip lounge intent (if present)
@@ -176,34 +311,86 @@ func (s *BookingOrchestratorService) CreateIntent(
 		if err != nil {
 			return nil, err
 		}
-
-		if req.ReturnPostTripLounge != nil {
-			returnPostLoungePayload, returnFare, err := s.processLoungeIntent(req.ReturnPostTripLounge, intent.ID, expiresAt, "return_post_trip")
-			if err != nil {
-				return nil, err
-			}
-			loungePayload.ReturnLounge = returnPostLoungePayload
-			returnPostLoungeFare = returnFare
-			loungeFare += returnFare
-		}
-
-		intent.PostTripLoungeIntent = loungePayload
-		intent.PostLoungeFare = loungeFare
+		postJson, _ := json.Marshal(loungePayload)
+		intent.Legs = append(intent.Legs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePostOutbound,
+			LegIntent:       postJson,
+			Fare:            loungeFare,
+			SequenceOrder:   seq,
+		})
+		seq++
+		postLoungeFare = loungeFare
 	}
 
-	// 7. Calculate totals
-	intent.TotalAmount = intent.BusFare + intent.PreLoungeFare + intent.TransitLoungeFare + intent.PostLoungeFare
+	if req.ReturnPostTripLounge != nil {
+		returnPostLoungePayload, returnFare, err := s.processLoungeIntent(req.ReturnPostTripLounge, intent.ID, expiresAt, "return_post_trip")
+		if err != nil {
+			return nil, err
+		}
+		retPostJson, _ := json.Marshal(returnPostLoungePayload)
+		intent.Legs = append(intent.Legs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePostReturn,
+			LegIntent:       retPostJson,
+			Fare:            returnFare,
+			SequenceOrder:   seq,
+		})
+		seq++
+		returnPostLoungeFare = returnFare
+	}
+
+	// 8. Calculate totals and check for loyalty tier discount
+	subtotalAmount := totalBusFare + preLoungeFare + transitLoungeFare + postLoungeFare + returnPreLoungeFare + returnPostLoungeFare
+
+	var discountApplied *models.IntentDiscountInfo
+	loyaltyDiscountAmount := 0.0
+
+	// Check passenger loyalty tier if there is bus fare (discounts apply to bus fares)
+	if totalBusFare > 0 {
+		points, err := s.passengerRepo.GetLoyaltyPoints(userID)
+		if err != nil {
+			s.logger.WithError(err).Warn("Failed to retrieve passenger loyalty points for discount")
+		} else if points >= 100 {
+			tierName, discountPct := getLoyaltyTierAndDiscount(points)
+			if discountPct > 0 {
+				loyaltyDiscountAmount = math.Round((totalBusFare*(discountPct/100.0))*100) / 100.0
+				discountApplied = &models.IntentDiscountInfo{
+					Code:           fmt.Sprintf("LOYALTY_%s", strings.ToUpper(tierName)),
+					DiscountType:   "percentage",
+					DiscountValue:  discountPct,
+					DiscountAmount: loyaltyDiscountAmount,
+				}
+				s.logger.WithFields(logrus.Fields{
+					"user_id":         userID,
+					"points":          points,
+					"tier":            tierName,
+					"discount_pct":    discountPct,
+					"discount_amount": loyaltyDiscountAmount,
+				}).Info("Applied passenger loyalty discount to bus fare")
+			}
+		}
+	}
+
+	intent.TotalAmount = subtotalAmount - loyaltyDiscountAmount
+	if intent.TotalAmount < 0 {
+		intent.TotalAmount = 0
+	}
+
 	intent.PricingSnapshot = models.PricingSnapshot{
-		BusFare:              intent.BusFare,
+		BusFare:              totalBusFare,
 		ReturnBusFare:        returnBusFare,
-		PreLoungeFare:        intent.PreLoungeFare,
+		PreLoungeFare:        preLoungeFare,
 		ReturnPreLoungeFare:  returnPreLoungeFare,
-		TransitLoungeFare:    intent.TransitLoungeFare,
-		PostLoungeFare:       intent.PostLoungeFare,
+		TransitLoungeFare:    transitLoungeFare,
+		PostLoungeFare:       postLoungeFare,
 		ReturnPostLoungeFare: returnPostLoungeFare,
 		Total:                intent.TotalAmount,
 		Currency:             intent.Currency,
 		CalculatedAt:         time.Now(),
+		DiscountApplied:      discountApplied,
 	}
 
 	// 8. Save intent to database
@@ -251,13 +438,13 @@ func (s *BookingOrchestratorService) CreateIntent(
 			s.intentRepo.UpdateIntentExpired(intent.ID)
 			return nil, err
 		}
-		if req.ReturnPreTripLounge != nil {
-			err := s.createLoungeHold(intent.ID, req.ReturnPreTripLounge, expiresAt, "return_pre_trip")
-			if err != nil {
-				s.rollbackHolds(intent.ID)
-				s.intentRepo.UpdateIntentExpired(intent.ID)
-				return nil, err
-			}
+	}
+	if req.ReturnPreTripLounge != nil {
+		err := s.createLoungeHold(intent.ID, req.ReturnPreTripLounge, expiresAt, "return_pre_trip")
+		if err != nil {
+			s.rollbackHolds(intent.ID)
+			s.intentRepo.UpdateIntentExpired(intent.ID)
+			return nil, err
 		}
 	}
 	if req.TransitLounge != nil {
@@ -275,13 +462,13 @@ func (s *BookingOrchestratorService) CreateIntent(
 			s.intentRepo.UpdateIntentExpired(intent.ID)
 			return nil, err
 		}
-		if req.ReturnPostTripLounge != nil {
-			err := s.createLoungeHold(intent.ID, req.ReturnPostTripLounge, expiresAt, "return_post_trip")
-			if err != nil {
-				s.rollbackHolds(intent.ID)
-				s.intentRepo.UpdateIntentExpired(intent.ID)
-				return nil, err
-			}
+	}
+	if req.ReturnPostTripLounge != nil {
+		err := s.createLoungeHold(intent.ID, req.ReturnPostTripLounge, expiresAt, "return_post_trip")
+		if err != nil {
+			s.rollbackHolds(intent.ID)
+			s.intentRepo.UpdateIntentExpired(intent.ID)
+			return nil, err
 		}
 	}
 
@@ -384,6 +571,38 @@ func (s *BookingOrchestratorService) processBusIntent(
 		}
 	}
 
+	// 5a. Build legs payload if present
+	var legsPayload []models.BusIntentLegPayload
+	if len(req.Legs) > 0 {
+		for _, legReq := range req.Legs {
+			legSeats := make([]models.BusIntentSeat, len(legReq.Seats))
+			for j, reqSeat := range legReq.Seats {
+				seat, exists := seatMap[reqSeat.TripSeatID]
+				if !exists {
+					return nil, 0, fmt.Errorf("seat %s not found in leg", reqSeat.TripSeatID)
+				}
+				legSeats[j] = models.BusIntentSeat{
+					TripSeatID:      reqSeat.TripSeatID,
+					SeatNumber:      seat.SeatNumber,
+					SeatType:        seat.SeatType,
+					SeatPrice:       seat.SeatPrice,
+					PassengerName:   reqSeat.PassengerName,
+					PassengerPhone:  reqSeat.PassengerPhone,
+					PassengerGender: reqSeat.PassengerGender,
+					IsPrimary:       reqSeat.IsPrimary,
+				}
+			}
+			legsPayload = append(legsPayload, models.BusIntentLegPayload{
+				ScheduledTripID:   legReq.ScheduledTripID,
+				BoardingStopID:    legReq.BoardingStopID,
+				BoardingStopName:  legReq.BoardingStopName,
+				AlightingStopID:   legReq.AlightingStopID,
+				AlightingStopName: legReq.AlightingStopName,
+				Seats:             legSeats,
+			})
+		}
+	}
+
 	payload := &models.BusIntentPayload{
 		ScheduledTripID:   req.ScheduledTripID,
 		BoardingStopID:    req.BoardingStopID,
@@ -398,6 +617,7 @@ func (s *BookingOrchestratorService) processBusIntent(
 		SearchFromLounge:  req.SearchFromLounge,
 		SearchToLounge:    req.SearchToLounge,
 		TripInfo:          tripInfo,
+		Legs:              legsPayload,
 	}
 
 	return payload, totalFare, nil
@@ -416,7 +636,7 @@ func (s *BookingOrchestratorService) processLoungeIntent(
 		return nil, 0, fmt.Errorf("invalid lounge_id for %s lounge", loungeType)
 	}
 
-	lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
+	lounge, err := s.loungePricing.GetLoungeByID(loungeID)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get lounge: %w", err)
 	}
@@ -433,7 +653,7 @@ func (s *BookingOrchestratorService) processLoungeIntent(
 	}
 
 	// 3. Get lounge price based on pricing type
-	priceStr, err := s.loungeBookingRepo.GetLoungePrice(loungeID, req.PricingType)
+	priceStr, err := s.loungePricing.GetLoungePrice(loungeID, req.PricingType)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get lounge price: %w", err)
 	}
@@ -459,13 +679,17 @@ func (s *BookingOrchestratorService) processLoungeIntent(
 	var preOrderTotal float64
 	preOrders := make([]models.LoungeIntentPreOrder, 0)
 	for _, po := range req.PreOrders {
-		productID, err := uuid.Parse(po.ProductID)
-		if err != nil {
-			continue
+		// A zero or negative quantity would lower the price. CreateIntent's
+		// binding already refuses it; add-lounge payloads aren't bound that way.
+		if po.Quantity < 1 {
+			return nil, 0, invalidPreOrder(po.ProductID, models.PreOrderInvalidQuantity,
+				"pre-order quantity for product %s at the %s lounge must be at least 1", po.ProductID, loungeType)
 		}
-		product, err := s.loungeBookingRepo.GetProductByID(productID)
-		if err != nil || product == nil {
-			continue
+		// Refuse (422) a product of another lounge, an inactive one, or an
+		// unknown one, instead of charging for it or dropping it silently.
+		product, err := s.lookUpPreOrderProduct(po.ProductID, loungeID, loungeType)
+		if err != nil {
+			return nil, 0, err
 		}
 
 		var unitPrice float64
@@ -495,6 +719,9 @@ func (s *BookingOrchestratorService) processLoungeIntent(
 		LoungeID:                  req.LoungeID,
 		LoungeName:                lounge.LoungeName,
 		PricingType:               req.PricingType,
+		Date:                      req.Date,
+		CheckInTime:               req.CheckInTime,
+		CheckOutTime:              req.CheckOutTime,
 		GuestCount:                guestCount,
 		Guests:                    guests,
 		PreOrders:                 preOrders,
@@ -586,7 +813,7 @@ func (s *BookingOrchestratorService) InitiatePayment(
 	amountStr := fmt.Sprintf("%.2f", intent.TotalAmount)
 
 	// 5. Update intent to payment_pending
-	if err := s.intentRepo.UpdateIntentPaymentPending(intent.ID, paymentRef); err != nil {
+	if err := s.intentRepo.UpdateIntentPaymentPending(intent.ID); err != nil {
 		return nil, fmt.Errorf("failed to update intent: %w", err)
 	}
 
@@ -596,12 +823,20 @@ func (s *BookingOrchestratorService) InitiatePayment(
 	// Check if PAYable service is configured
 	if s.payableService != nil && s.payableService.IsConfigured() {
 		// Use real PAYable integration
+		var pName, pPhone string
+		if intent.PassengerName != nil {
+			pName = *intent.PassengerName
+		}
+		if intent.PassengerPhone != nil {
+			pPhone = *intent.PassengerPhone
+		}
+
 		payableParams := &InitiatePaymentParams{
 			InvoiceID:        paymentRef,
 			Amount:           amountStr,
 			CurrencyCode:     intent.Currency,
-			CustomerName:     intent.PassengerName,
-			CustomerPhone:    intent.PassengerPhone,
+			CustomerName:     pName,
+			CustomerPhone:    pPhone,
 			OrderDescription: fmt.Sprintf("Bus Booking - %s", paymentRef),
 		}
 
@@ -666,6 +901,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 	intentID uuid.UUID,
 	userID uuid.UUID,
 	paymentReference *string,
+	paymentGateway *string,
 ) (*models.ConfirmBookingResponse, error) {
 	// 1. Get intent
 	intent, err := s.intentRepo.GetIntentByID(intentID)
@@ -681,22 +917,22 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		"intent_id":                 intent.ID,
 		"intent_type":               intent.IntentType,
 		"status":                    intent.Status,
-		"has_bus_intent":            intent.BusIntent != nil,
-		"has_pre_lounge_intent":     intent.PreTripLoungeIntent != nil,
-		"has_transit_lounge_intent": intent.TransitLoungeIntent != nil,
-		"has_post_lounge_intent":    intent.PostTripLoungeIntent != nil,
-		"pre_lounge_fare":           intent.PreLoungeFare,
-		"transit_lounge_fare":       intent.TransitLoungeFare,
-		"post_lounge_fare":          intent.PostLoungeFare,
+		"has_bus_intent":            intent.GetBusIntent() != nil,
+		"has_pre_lounge_intent":     intent.GetPreTripLoungeIntent() != nil,
+		"has_transit_lounge_intent": intent.GetTransitLoungeIntent() != nil,
+		"has_post_lounge_intent":    intent.GetPostTripLoungeIntent() != nil,
+		"pre_lounge_fare":           intent.PricingSnapshot.PreLoungeFare,
+		"transit_lounge_fare":       intent.PricingSnapshot.TransitLoungeFare,
+		"post_lounge_fare":          intent.PricingSnapshot.PostLoungeFare,
 		"total_amount":              intent.TotalAmount,
 	}
 	// Add lounge IDs if present for detailed diagnosis
-	if intent.PreTripLoungeIntent != nil {
-		confirmFields["pre_lounge_id"] = intent.PreTripLoungeIntent.LoungeID
-		confirmFields["pre_lounge_name"] = intent.PreTripLoungeIntent.LoungeName
+	if intent.GetPreTripLoungeIntent() != nil {
+		confirmFields["pre_lounge_id"] = intent.GetPreTripLoungeIntent().LoungeID
+		confirmFields["pre_lounge_name"] = intent.GetPreTripLoungeIntent().LoungeName
 	}
-	if intent.PostTripLoungeIntent != nil {
-		confirmFields["post_lounge_id"] = intent.PostTripLoungeIntent.LoungeID
+	if intent.GetPostTripLoungeIntent() != nil {
+		confirmFields["post_lounge_id"] = intent.GetPostTripLoungeIntent().LoungeID
 	}
 	s.logger.WithFields(confirmFields).Info("ConfirmBooking: Retrieved intent for confirmation")
 
@@ -719,11 +955,67 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		return nil, fmt.Errorf("intent cannot be confirmed (status: %s)", intent.Status)
 	}
 
-	// 5. Verify payment (in production, would check with gateway)
-	// For now, we trust the payment reference
-	if paymentReference != nil && *paymentReference != "" {
+	// 5. Handle internal wallet payment
+	if paymentGateway != nil && *paymentGateway == "internal_wallet" {
+		if s.walletService == nil {
+			return nil, fmt.Errorf("wallet service not configured")
+		}
+		// Deduct balance (nothing to deduct when discounts bring the total to zero)
+		if intent.TotalAmount != 0 {
+			err := s.walletService.DeductBalance(
+				userID,
+				intent.TotalAmount,
+				intent.ID.String(),
+				fmt.Sprintf("Booking Payment: %s", intent.ID.String()[:8]),
+			)
+			if err != nil {
+				s.logger.WithError(err).Warn("Failed to deduct wallet balance during confirm")
+				return nil, fmt.Errorf("wallet payment failed: %w", err)
+			}
+		}
+
+		// Map payment status for internal wallet
 		if err := s.intentRepo.UpdateIntentPaymentSuccess(intent.ID); err != nil {
-			s.logger.WithError(err).Warn("Failed to update payment status")
+			s.logger.WithError(err).Warn("Failed to update payment status after wallet deduction")
+		}
+	} else {
+		// 5b. Verify payment for external gateways
+		// For now, we trust the payment reference
+		if paymentReference != nil && *paymentReference != "" {
+			if err := s.intentRepo.UpdateIntentPaymentSuccess(intent.ID); err != nil {
+				s.logger.WithError(err).Warn("Failed to update payment status")
+			}
+
+			pg := "payhere"
+			if paymentGateway != nil && *paymentGateway != "" {
+				pg = *paymentGateway
+			}
+
+			refID := intent.ID
+			subtotal := intent.TotalAmount
+			discountAmount := 0.0
+			if intent.PricingSnapshot.DiscountApplied != nil {
+				discountAmount = intent.PricingSnapshot.DiscountApplied.DiscountAmount
+				subtotal = intent.TotalAmount + discountAmount
+			}
+			globalTx := &models.Transaction{
+				UserID:            userID,
+				ReferenceType:     "booking", // Refers to a booking intent in this phase
+				ReferenceID:       &refID,
+				PaymentSource:     pg,
+				ProviderReference: paymentReference,
+				Subtotal:          subtotal,
+				TaxAmount:         0,
+				TotalAmount:       intent.TotalAmount,
+				PriceBreakdown: models.TransactionPriceBreakdown{
+					"payment_amount":  intent.TotalAmount,
+					"discount_amount": discountAmount,
+				},
+				Status: "success",
+			}
+			if err := s.transactionRepo.CreateTransaction(nil, globalTx); err != nil {
+				s.logger.WithError(err).Warn("Failed to create global transaction for external gateway")
+			}
 		}
 	}
 
@@ -735,12 +1027,13 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 	// 7. Create actual bookings in a transaction
 	var busBookingID, preLoungeBookingID, transitLoungeBookingID, postLoungeBookingID *uuid.UUID
 	var returnBusBookingID, returnPreLoungeBookingID, returnPostLoungeBookingID *uuid.UUID
+	_, _, _ = returnBusBookingID, returnPreLoungeBookingID, returnPostLoungeBookingID
 	var masterRef string
 	var masterBookingID *uuid.UUID
 
 	// Create bus booking if present
-	if intent.BusIntent != nil {
-		busBooking, bookingRef, masterID, err := s.createBusBookingFromIntent(intent)
+	if intent.GetBusIntent() != nil {
+		busBooking, bookingRef, masterID, err := s.createBusBookingFromIntent(intent, paymentReference, paymentGateway)
 		if err != nil {
 			// Mark as confirmation failed
 			s.intentRepo.UpdateIntentConfirmationFailed(intent.ID)
@@ -750,10 +1043,58 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		busBookingID = &busBookingUUID
 		masterRef = bookingRef
 		masterBookingID = masterID
+	} else {
+		// For intents without a bus booking (e.g. lounge_only), we must still create a master booking record.
+		pName := ""
+		if intent.PassengerName != nil {
+			pName = *intent.PassengerName
+		} else if intent.GetPreTripLoungeIntent() != nil && len(intent.GetPreTripLoungeIntent().Guests) > 0 {
+			pName = intent.GetPreTripLoungeIntent().Guests[0].GuestName
+		}
+
+		pPhone := ""
+		if intent.PassengerPhone != nil {
+			pPhone = *intent.PassengerPhone
+		}
+
+		bType := models.BookingTypeLoungeOnly
+		if intent.IntentType != models.IntentTypeLoungeOnly {
+			bType = models.BookingType(intent.IntentType)
+		}
+
+		now := time.Now()
+		masterBooking := &models.MasterBooking{
+			UserID:           intent.UserID.String(),
+			BookingType:      bType,
+			BookingIntentID:  intent.ID.String(),
+			Subtotal:         intent.TotalAmount,
+			TotalAmount:      intent.TotalAmount,
+			PaymentStatus:    models.MasterPaymentPaid,
+			PaymentGateway:   paymentGateway,
+			PaymentReference: paymentReference,
+			PaymentMethod:    paymentGateway, // Fallback mapping as method is not explicitly passed
+			PaidAt:           &now,
+			BookingStatus:    models.MasterBookingConfirmed,
+			PassengerName:    pName,
+			PassengerPhone:   pPhone,
+			BookingSource:    models.BookingSourceApp,
+		}
+
+		userEmail, _, _ := s.passengerRepo.GetUserEmailAndGender(intent.UserID)
+		masterBooking.PassengerEmail = userEmail
+
+		response, err := s.appBookingRepo.CreateBooking(masterBooking, nil, nil, s.tripSeatRepo)
+		if err != nil {
+			s.intentRepo.UpdateIntentConfirmationFailed(intent.ID)
+			return nil, fmt.Errorf("failed to create master booking: %w", err)
+		}
+		masterID, _ := uuid.Parse(response.Booking.ID)
+		masterBookingID = &masterID
+		masterRef = response.Booking.BookingReference
 	}
 
 	// Create pre-trip lounge booking if present
-	if intent.PreTripLoungeIntent != nil {
+	if intent.GetPreTripLoungeIntent() != nil {
 		// Determine booking type: standalone for lounge-only, pre_trip when with bus
 		loungeBookingType := "pre_trip"
 		if intent.IntentType == models.IntentTypeLoungeOnly {
@@ -762,18 +1103,18 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 
 		s.logger.WithFields(logrus.Fields{
 			"intent_id":    intent.ID,
-			"lounge_id":    intent.PreTripLoungeIntent.LoungeID,
-			"lounge_name":  intent.PreTripLoungeIntent.LoungeName,
-			"total_price":  intent.PreTripLoungeIntent.TotalPrice,
+			"lounge_id":    intent.GetPreTripLoungeIntent().LoungeID,
+			"lounge_name":  intent.GetPreTripLoungeIntent().LoungeName,
+			"total_price":  intent.GetPreTripLoungeIntent().TotalPrice,
 			"booking_type": loungeBookingType,
 		}).Info("Creating lounge booking from intent")
 
-		preLoungeBooking, err := s.createLoungeBookingFromIntent(intent, intent.PreTripLoungeIntent, loungeBookingType, masterBookingID, busBookingID)
+		preLoungeBooking, err := s.createLoungeBookingFromIntent(intent, intent.GetPreTripLoungeIntent(), loungeBookingType, masterBookingID, busBookingID)
 		if err != nil {
 			s.logger.WithFields(logrus.Fields{
 				"error":        err.Error(),
 				"intent_id":    intent.ID,
-				"lounge_id":    intent.PreTripLoungeIntent.LoungeID,
+				"lounge_id":    intent.GetPreTripLoungeIntent().LoungeID,
 				"booking_type": loungeBookingType,
 			}).Error("Failed to create lounge booking")
 
@@ -795,8 +1136,8 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 			}
 
 			// Create return pre-trip lounge booking if present
-			if intent.PreTripLoungeIntent.ReturnLounge != nil {
-				returnPreBooking, err := s.createLoungeBookingFromIntent(intent, intent.PreTripLoungeIntent.ReturnLounge, "return_pre_trip", masterBookingID, busBookingID)
+			if intent.GetPreTripLoungeIntent().ReturnLounge != nil {
+				returnPreBooking, err := s.createLoungeBookingFromIntent(intent, intent.GetPreTripLoungeIntent().ReturnLounge, "return_pre_trip", masterBookingID, busBookingID)
 				if err != nil {
 					s.logger.WithError(err).Error("Failed to create return pre-trip lounge booking")
 				} else {
@@ -804,7 +1145,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 					returnPreLoungeBookingID = &id
 					// We don't link the return lounge booking ID back to the intents table since it requires no schema changes
 					s.logger.WithField("return_pre_lounge_booking_id", returnPreBooking.ID).Info("Return pre-trip lounge booking inserted successfully")
-					
+
 					// Confirm the hold & status separately (usually handled via returned ID, we'll manually apply it since it isn't in intent table)
 					s.loungeBookingRepo.UpdateLoungeBookingStatus(returnPreBooking.ID, models.LoungeBookingStatusConfirmed)
 					s.loungeBookingRepo.UpdatePaymentStatus(returnPreBooking.ID, models.LoungePaymentPaid)
@@ -812,7 +1153,7 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 			}
 
 			// Create transport booking if requested
-			if err := s.createTransportBookingFromIntent(intent, intent.PreTripLoungeIntent, masterBookingID, "user_to_lounge"); err != nil {
+			if err := s.createTransportBookingFromIntent(intent, intent.GetPreTripLoungeIntent(), masterBookingID, "pre_trip"); err != nil {
 				s.logger.WithError(err).Error("Failed to create transport booking for pre-trip lounge")
 			}
 		}
@@ -821,15 +1162,15 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 	}
 
 	// Create transit lounge booking if present
-	if intent.TransitLoungeIntent != nil {
+	if intent.GetTransitLoungeIntent() != nil {
 		s.logger.WithFields(logrus.Fields{
 			"intent_id":   intent.ID,
-			"lounge_id":   intent.TransitLoungeIntent.LoungeID,
-			"lounge_name": intent.TransitLoungeIntent.LoungeName,
-			"total_price": intent.TransitLoungeIntent.TotalPrice,
+			"lounge_id":   intent.GetTransitLoungeIntent().LoungeID,
+			"lounge_name": intent.GetTransitLoungeIntent().LoungeName,
+			"total_price": intent.GetTransitLoungeIntent().TotalPrice,
 		}).Info("Creating transit lounge booking from intent")
 
-		transitLoungeBooking, err := s.createLoungeBookingFromIntent(intent, intent.TransitLoungeIntent, "transit", masterBookingID, busBookingID)
+		transitLoungeBooking, err := s.createLoungeBookingFromIntent(intent, intent.GetTransitLoungeIntent(), "transit", masterBookingID, busBookingID)
 		if err != nil {
 			s.logger.WithError(err).Error("Failed to create transit lounge booking")
 		} else {
@@ -840,20 +1181,20 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 			}
 
 			// Create transport booking if requested
-			if err := s.createTransportBookingFromIntent(intent, intent.TransitLoungeIntent, masterBookingID, "user_to_lounge"); err != nil {
+			if err := s.createTransportBookingFromIntent(intent, intent.GetTransitLoungeIntent(), masterBookingID, "transit"); err != nil {
 				s.logger.WithError(err).Error("Failed to create transport booking for transit lounge")
 			}
 		}
 	}
 
 	// Create post-trip lounge booking if present
-	if intent.PostTripLoungeIntent != nil {
-		postLoungeBooking, err := s.createLoungeBookingFromIntent(intent, intent.PostTripLoungeIntent, "post_trip", masterBookingID, busBookingID)
+	if intent.GetPostTripLoungeIntent() != nil {
+		postLoungeBooking, err := s.createLoungeBookingFromIntent(intent, intent.GetPostTripLoungeIntent(), "post_trip", masterBookingID, busBookingID)
 		if err != nil {
 			s.logger.WithFields(logrus.Fields{
 				"error":     err.Error(),
 				"intent_id": intent.ID,
-				"lounge_id": intent.PostTripLoungeIntent.LoungeID,
+				"lounge_id": intent.GetPostTripLoungeIntent().LoungeID,
 			}).Error("Failed to create post-trip lounge booking")
 		} else {
 			id := postLoungeBooking.ID
@@ -863,29 +1204,31 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 			}
 
 			// Create return post-trip lounge booking if present
-			if intent.PostTripLoungeIntent.ReturnLounge != nil {
-				returnPostBooking, err := s.createLoungeBookingFromIntent(intent, intent.PostTripLoungeIntent.ReturnLounge, "return_post_trip", masterBookingID, busBookingID)
+			if intent.GetPostTripLoungeIntent().ReturnLounge != nil {
+				returnPostBooking, err := s.createLoungeBookingFromIntent(intent, intent.GetPostTripLoungeIntent().ReturnLounge, "return_post_trip", masterBookingID, busBookingID)
 				if err != nil {
 					s.logger.WithError(err).Error("Failed to create return post-trip lounge booking")
 				} else {
 					id := returnPostBooking.ID
 					returnPostLoungeBookingID = &id
 					s.logger.WithField("return_post_lounge_booking_id", returnPostBooking.ID).Info("Return post-trip lounge booking inserted successfully")
-					
+
 					s.loungeBookingRepo.UpdateLoungeBookingStatus(returnPostBooking.ID, models.LoungeBookingStatusConfirmed)
 					s.loungeBookingRepo.UpdatePaymentStatus(returnPostBooking.ID, models.LoungePaymentPaid)
 				}
 			}
 
 			// Create transport booking if requested
-			if err := s.createTransportBookingFromIntent(intent, intent.PostTripLoungeIntent, masterBookingID, "user_to_location"); err != nil {
+			if err := s.createTransportBookingFromIntent(intent, intent.GetPostTripLoungeIntent(), masterBookingID, "post_trip"); err != nil {
 				s.logger.WithError(err).Error("Failed to create transport booking for post-trip lounge")
 			}
 		}
 	}
 
-	// 8. Mark intent as confirmed
-	if err := s.intentRepo.UpdateIntentConfirmed(intent.ID, busBookingID, returnBusBookingID, preLoungeBookingID, transitLoungeBookingID, postLoungeBookingID, returnPreLoungeBookingID, returnPostLoungeBookingID); err != nil {
+	// 8. Mark intent as confirmed and, in the same transaction, turn its
+	// assistance drafts into requests linked to the bookings just created
+	// (SCRUM-14).
+	if err := s.confirmIntentWithAssistance(intent.ID, masterBookingID); err != nil {
 		return nil, fmt.Errorf("failed to mark intent as confirmed: %w", err)
 	}
 
@@ -921,6 +1264,21 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 	// 11. Refresh intent to get booking IDs
 	intent, _ = s.intentRepo.GetIntentByID(intentID)
 
+	// 12. Award loyalty points based on total amount (1 point per 100 LKR spent, min 1 point)
+	pointsToAward := int(intent.TotalAmount / 100)
+	if pointsToAward < 1 {
+		pointsToAward = 1
+	}
+	if err := s.passengerRepo.AddLoyaltyPoints(userID, pointsToAward, masterRef); err != nil {
+		s.logger.WithError(err).Error("Failed to award loyalty points")
+	} else {
+		s.logger.WithFields(logrus.Fields{
+			"points":    pointsToAward,
+			"user_id":   userID,
+			"reference": masterRef,
+		}).Info("Loyalty points awarded successfully")
+	}
+
 	s.logger.WithFields(logrus.Fields{
 		"intent_id":                 intentID,
 		"master_reference":          masterRef,
@@ -930,12 +1288,19 @@ func (s *BookingOrchestratorService) ConfirmBooking(
 		"post_lounge_booking_id":    postLoungeBookingID,
 	}).Info("Booking confirmed successfully")
 
+	// Send Booking Confirmation SMS via Intent Passenger Phone
+	if s.smsGateway != nil && intent.PassengerPhone != nil && *intent.PassengerPhone != "" {
+		s.logger.Info("Sending booking confirmation SMS notification via orchestrator")
+		msg := fmt.Sprintf("Your booking is confirmed! Ref: %s. Total: %.2f", masterRef, intent.TotalAmount)
+		go s.smsGateway.SendBulkSMS([]string{*intent.PassengerPhone}, msg)
+	}
+
 	return s.buildConfirmResponse(intent), nil
 }
 
 // createBusBookingFromIntent creates a bus booking from intent data
-func (s *BookingOrchestratorService) createBusBookingFromIntent(intent *models.BookingIntent) (*models.BusBooking, string, *uuid.UUID, error) {
-	busIntent := intent.BusIntent
+func (s *BookingOrchestratorService) createBusBookingFromIntent(intent *models.BookingIntent, paymentReference *string, paymentGateway *string) (*models.BusBooking, string, *uuid.UUID, error) {
+	busIntent := intent.GetBusIntent()
 
 	// Critical: scheduled_trip_id must be a valid non-empty UUID string.
 	// If the JSONB payload was stored/retrieved incorrectly, this prevents
@@ -947,135 +1312,210 @@ func (s *BookingOrchestratorService) createBusBookingFromIntent(intent *models.B
 
 	// Determine booking type based on lounge intents
 	bookingType := models.BookingTypeBusOnly
-	totalAmount := intent.BusFare
-	if intent.PreTripLoungeIntent != nil || intent.TransitLoungeIntent != nil || intent.PostTripLoungeIntent != nil {
+	if intent.GetPreTripLoungeIntent() != nil || intent.GetTransitLoungeIntent() != nil || intent.GetPostTripLoungeIntent() != nil {
 		bookingType = models.BookingTypeBusWithLounge
-		totalAmount = intent.TotalAmount
 	}
+
+	discountAmount := 0.0
+	var promoCode *string
+	var promoDiscountType *string
+	var promoDiscountValue float64
+
+	if intent.PricingSnapshot.DiscountApplied != nil {
+		discountAmount = intent.PricingSnapshot.DiscountApplied.DiscountAmount
+		promoCode = &intent.PricingSnapshot.DiscountApplied.Code
+		promoDiscountType = &intent.PricingSnapshot.DiscountApplied.DiscountType
+		promoDiscountValue = intent.PricingSnapshot.DiscountApplied.DiscountValue
+	}
+
+	subtotal := intent.TotalAmount + discountAmount
 
 	loungeTotal := 0.0
 	loungeTransportTotal := 0.0
 	preOrderTotal := 0.0
 
-	if intent.PreTripLoungeIntent != nil {
-		loungeTotal += intent.PreTripLoungeIntent.BasePrice
-		preOrderTotal += intent.PreTripLoungeIntent.PreOrderTotal
+	if intent.GetPreTripLoungeIntent() != nil {
+		loungeTotal += intent.GetPreTripLoungeIntent().BasePrice
+		preOrderTotal += intent.GetPreTripLoungeIntent().PreOrderTotal
 	}
-	if intent.TransitLoungeIntent != nil {
-		loungeTotal += intent.TransitLoungeIntent.BasePrice
-		preOrderTotal += intent.TransitLoungeIntent.PreOrderTotal
+	if intent.GetTransitLoungeIntent() != nil {
+		loungeTotal += intent.GetTransitLoungeIntent().BasePrice
+		preOrderTotal += intent.GetTransitLoungeIntent().PreOrderTotal
 	}
-	if intent.PostTripLoungeIntent != nil {
-		loungeTotal += intent.PostTripLoungeIntent.BasePrice
-		preOrderTotal += intent.PostTripLoungeIntent.PreOrderTotal
+	if intent.GetPostTripLoungeIntent() != nil {
+		loungeTotal += intent.GetPostTripLoungeIntent().BasePrice
+		preOrderTotal += intent.GetPostTripLoungeIntent().PreOrderTotal
 	}
 
-	for _, tr := range intent.TransportIntents {
+	for _, tr := range intent.GetTransportIntents() {
 		loungeTransportTotal += tr.TransportPrice
 	}
 
+	now := time.Now()
 	// Build master booking
 	masterBooking := &models.MasterBooking{
-		UserID:               intent.UserID.String(),
-		BookingType:          bookingType,
-		BusTotal:             intent.BusFare,
-		LoungeTotal:          loungeTotal,
-		LoungeTransportTotal: loungeTransportTotal,
-		PreOrderTotal:        preOrderTotal,
-		Subtotal:             totalAmount,
-		TotalAmount:          totalAmount,
-		PaymentStatus:        models.MasterPaymentPaid, // Paid via intent
-		BookingStatus:        models.MasterBookingConfirmed,
-		PassengerName:        busIntent.PassengerName,
-		PassengerPhone:       busIntent.PassengerPhone,
-		PassengerEmail:       busIntent.PassengerEmail,
-		BookingSource:        models.BookingSourceApp,
-		SearchFromLounge:     busIntent.SearchFromLounge,
-		SearchToLounge:       busIntent.SearchToLounge,
+		UserID:             intent.UserID.String(),
+		BookingType:        bookingType,
+		BookingIntentID:    intent.ID.String(),
+		Subtotal:           subtotal,
+		DiscountAmount:     discountAmount,
+		TotalAmount:        intent.TotalAmount,
+		PromoCode:          promoCode,
+		PromoDiscountType:  promoDiscountType,
+		PromoDiscountValue: promoDiscountValue,
+		PaymentStatus:      models.MasterPaymentPaid, // Paid via intent
+		PaymentGateway:     paymentGateway,
+		PaymentReference:   paymentReference,
+		PaymentMethod:      paymentGateway, // Fallback mapping
+		PaidAt:             &now,
+		BookingStatus:      models.MasterBookingConfirmed,
+		PassengerName:      busIntent.PassengerName,
+		PassengerPhone:     busIntent.PassengerPhone,
+		PassengerEmail:     busIntent.PassengerEmail,
+		BookingSource:      models.BookingSourceApp,
+		SearchFromLounge:   busIntent.SearchFromLounge,
+		SearchToLounge:     busIntent.SearchToLounge,
 	}
 
 	// Prepare multiple bus bookings if a return trip exists
 	var busBookings []*models.BusBooking
 	var allSeats [][]models.BusBookingSeat
 
-	departureFare := intent.BusFare
+	departureFare := intent.PricingSnapshot.BusFare
 	if intent.PricingSnapshot.ReturnBusFare > 0 {
-		departureFare = intent.BusFare - intent.PricingSnapshot.ReturnBusFare
+		departureFare = intent.PricingSnapshot.BusFare - intent.PricingSnapshot.ReturnBusFare
 	}
 
-	// 1. Departure Bus Booking
-	depBusBooking := &models.BusBooking{
-		ScheduledTripID: busIntent.ScheduledTripID,
-		BoardingStopID:  busIntent.BoardingStopID,
-		AlightingStopID: busIntent.AlightingStopID,
-		NumberOfSeats:   len(busIntent.Seats),
-		FarePerSeat:     0,
-		TotalFare:       departureFare,
-		Status:          models.BusBookingConfirmed,
-	}
-	if len(busIntent.Seats) > 0 {
-		depBusBooking.FarePerSeat = departureFare / float64(len(busIntent.Seats))
-	}
-	if busIntent.SpecialRequests != nil {
-		depBusBooking.SpecialRequests = busIntent.SpecialRequests
-	}
-
-	depSeats := make([]models.BusBookingSeat, len(busIntent.Seats))
-	for i, intentSeat := range busIntent.Seats {
-		tripSeatID := intentSeat.TripSeatID // Needs to be captured by value for pointer
-		depSeats[i] = models.BusBookingSeat{
-			TripSeatID:         &tripSeatID,
-			PassengerName:      intentSeat.PassengerName,
-			PassengerPhone:     intentSeat.PassengerPhone,
-			PassengerGender:    intentSeat.PassengerGender,
-			IsPrimaryPassenger: intentSeat.IsPrimary,
-			Status:             models.SeatBookingBooked,
-			SeatNumber:         intentSeat.SeatNumber,
-			SeatType:           intentSeat.SeatType,
-			SeatPrice:          intentSeat.SeatPrice,
-		}
-	}
-	busBookings = append(busBookings, depBusBooking)
-	allSeats = append(allSeats, depSeats)
-
-	// 2. Return Bus Booking (if any)
-	if busIntent.ReturnTrip != nil {
-		retIntent := busIntent.ReturnTrip
-		retFare := intent.PricingSnapshot.ReturnBusFare
-
-		retBusBooking := &models.BusBooking{
-			ScheduledTripID: retIntent.ScheduledTripID,
-			BoardingStopID:  retIntent.BoardingStopID,
-			AlightingStopID: retIntent.AlightingStopID,
-			NumberOfSeats:   len(retIntent.Seats),
-			FarePerSeat:     0,
-			TotalFare:       retFare,
-			Status:          models.BusBookingConfirmed,
-		}
-		if len(retIntent.Seats) > 0 {
-			retBusBooking.FarePerSeat = retFare / float64(len(retIntent.Seats))
-		}
-		if retIntent.SpecialRequests != nil {
-			retBusBooking.SpecialRequests = retIntent.SpecialRequests
-		}
-
-		retSeats := make([]models.BusBookingSeat, len(retIntent.Seats))
-		for i, intentSeat := range retIntent.Seats {
-			tripSeatID := intentSeat.TripSeatID // Capture by value
-			retSeats[i] = models.BusBookingSeat{
-				TripSeatID:         &tripSeatID,
-				PassengerName:      intentSeat.PassengerName,
-				PassengerPhone:     intentSeat.PassengerPhone,
-				PassengerGender:    intentSeat.PassengerGender,
-				IsPrimaryPassenger: intentSeat.IsPrimary,
-				Status:             models.SeatBookingBooked,
-				SeatNumber:         intentSeat.SeatNumber,
-				SeatType:           intentSeat.SeatType,
-				SeatPrice:          intentSeat.SeatPrice,
+	// Generate bookings for a payload (either forward or return)
+	processPayload := func(payload *models.BusIntentPayload, payloadFare float64, isReturn bool) {
+		if len(payload.Legs) > 0 {
+			// Calculate total raw price for scaling
+			var rawTotal float64
+			for _, leg := range payload.Legs {
+				for _, s := range leg.Seats {
+					rawTotal += s.SeatPrice
+				}
 			}
+
+			for _, leg := range payload.Legs {
+				var legRawPrice float64
+				for _, s := range leg.Seats {
+					legRawPrice += s.SeatPrice
+				}
+
+				scaledFare := payloadFare
+				if rawTotal > 0 {
+					scaledFare = (legRawPrice / rawTotal) * payloadFare
+				}
+				if promoDiscountValue > 0 {
+					scaledFare = scaledFare * (1.0 - (promoDiscountValue / 100.0))
+				}
+
+				book := &models.BusBooking{
+					ScheduledTripID: leg.ScheduledTripID,
+					BoardingStopID:  leg.BoardingStopID,
+					AlightingStopID: leg.AlightingStopID,
+					NumberOfSeats:   len(leg.Seats),
+					FarePerSeat:     0,
+					TotalFare:       scaledFare,
+					Status:          models.BusBookingConfirmed,
+					IsReturn:        isReturn,
+				}
+				if len(leg.Seats) > 0 {
+					book.FarePerSeat = scaledFare / float64(len(leg.Seats))
+				}
+				if payload.SpecialRequests != nil {
+					book.SpecialRequests = payload.SpecialRequests
+				}
+
+				legSeats := make([]models.BusBookingSeat, len(leg.Seats))
+				for i, intentSeat := range leg.Seats {
+					tripSeatID := intentSeat.TripSeatID // Capture by value
+
+					pName := intentSeat.PassengerName
+					if pName == "" {
+						pName = payload.PassengerName
+					}
+					var pPhone *string
+					if intentSeat.PassengerPhone == nil || *intentSeat.PassengerPhone == "" {
+						phoneVal := payload.PassengerPhone
+						pPhone = &phoneVal
+					} else {
+						pPhone = intentSeat.PassengerPhone
+					}
+
+					legSeats[i] = models.BusBookingSeat{
+						TripSeatID:         &tripSeatID,
+						PassengerName:      pName,
+						PassengerPhone:     pPhone,
+						PassengerGender:    intentSeat.PassengerGender,
+						IsPrimaryPassenger: intentSeat.IsPrimary,
+						Status:             models.SeatBookingBooked,
+						SeatNumber:         intentSeat.SeatNumber,
+						SeatType:           intentSeat.SeatType,
+						SeatPrice:          intentSeat.SeatPrice,
+					}
+				}
+				busBookings = append(busBookings, book)
+				allSeats = append(allSeats, legSeats)
+			}
+		} else {
+			book := &models.BusBooking{
+				ScheduledTripID: payload.ScheduledTripID,
+				BoardingStopID:  payload.BoardingStopID,
+				AlightingStopID: payload.AlightingStopID,
+				NumberOfSeats:   len(payload.Seats),
+				FarePerSeat:     0,
+				TotalFare:       payloadFare,
+				Status:          models.BusBookingConfirmed,
+				IsReturn:        isReturn,
+			}
+			if len(payload.Seats) > 0 {
+				book.FarePerSeat = payloadFare / float64(len(payload.Seats))
+			}
+			if payload.SpecialRequests != nil {
+				book.SpecialRequests = payload.SpecialRequests
+			}
+
+			legSeats := make([]models.BusBookingSeat, len(payload.Seats))
+			for i, intentSeat := range payload.Seats {
+				tripSeatID := intentSeat.TripSeatID // Capture by value
+
+				pName := intentSeat.PassengerName
+				if pName == "" {
+					pName = payload.PassengerName
+				}
+				var pPhone *string
+				if intentSeat.PassengerPhone == nil || *intentSeat.PassengerPhone == "" {
+					phoneVal := payload.PassengerPhone
+					pPhone = &phoneVal
+				} else {
+					pPhone = intentSeat.PassengerPhone
+				}
+
+				legSeats[i] = models.BusBookingSeat{
+					TripSeatID:         &tripSeatID,
+					PassengerName:      pName,
+					PassengerPhone:     pPhone,
+					PassengerGender:    intentSeat.PassengerGender,
+					IsPrimaryPassenger: intentSeat.IsPrimary,
+					Status:             models.SeatBookingBooked,
+					SeatNumber:         intentSeat.SeatNumber,
+					SeatType:           intentSeat.SeatType,
+					SeatPrice:          intentSeat.SeatPrice,
+				}
+			}
+			busBookings = append(busBookings, book)
+			allSeats = append(allSeats, legSeats)
 		}
-		busBookings = append(busBookings, retBusBooking)
-		allSeats = append(allSeats, retSeats)
+	}
+
+	// 1. Departure Bus Bookings
+	processPayload(busIntent, departureFare, false)
+
+	// 2. Return Bus Bookings (if any)
+	if busIntent.ReturnTrip != nil {
+		processPayload(busIntent.ReturnTrip, intent.PricingSnapshot.ReturnBusFare, true)
 	}
 
 	// Create booking
@@ -1113,10 +1553,28 @@ func (s *BookingOrchestratorService) createLoungeBookingFromIntent(
 
 	// Parse scheduled arrival from intent date/time
 	scheduledArrival := time.Now().Add(time.Hour) // Default fallback
+
 	if loungeIntent.Date != "" && loungeIntent.CheckInTime != "" {
-		parsedTime, err := time.Parse("2006-01-02 15:04", loungeIntent.Date+" "+loungeIntent.CheckInTime)
-		if err == nil {
-			scheduledArrival = parsedTime
+		// Try to clean date in case it's an ISO string, we just want the first 10 chars for 2006-01-02
+		dateStr := loungeIntent.Date
+		if len(dateStr) >= 10 {
+			dateStr = dateStr[:10]
+		}
+
+		timeStr := dateStr + " " + loungeIntent.CheckInTime
+
+		formats := []string{
+			"2006-01-02 15:04",
+			"2006-01-02 15:04:05",
+			"2006-01-02 03:04 PM",
+			time.RFC3339,
+		}
+
+		for _, layout := range formats {
+			if pt, err := time.ParseInLocation(layout, timeStr, time.Local); err == nil {
+				scheduledArrival = pt
+				break
+			}
 		}
 	}
 
@@ -1144,10 +1602,12 @@ func (s *BookingOrchestratorService) createLoungeBookingFromIntent(
 
 	// Set booking type
 	switch bookingType {
-	case "pre_trip":
+	case "pre_trip", "return_pre_trip":
 		booking.BookingType = models.LoungeBookingPreTrip
-	case "post_trip":
+	case "post_trip", "return_post_trip":
 		booking.BookingType = models.LoungeBookingPostTrip
+	case "transit":
+		booking.BookingType = models.LoungeBookingTransit
 	default:
 		booking.BookingType = models.LoungeBookingStandalone
 	}
@@ -1336,15 +1796,20 @@ func (s *BookingOrchestratorService) GetIntentStatus(
 	}
 
 	response := &models.GetIntentStatusResponse{
-		IntentID:      intent.ID,
-		Status:        intent.Status,
-		PaymentStatus: intent.PaymentStatus,
+		IntentID: intent.ID,
+		Status:   intent.Status,
 		PriceBreakdown: models.PriceBreakdown{
-			BusFare:        intent.BusFare,
-			PreLoungeFare:  intent.PreLoungeFare,
-			PostLoungeFare: intent.PostLoungeFare,
-			Total:          intent.TotalAmount,
-			Currency:       intent.Currency,
+			BusFare:              intent.PricingSnapshot.BusFare,
+			ReturnBusFare:        intent.PricingSnapshot.ReturnBusFare,
+			PreLoungeFare:        intent.PricingSnapshot.PreLoungeFare,
+			TransitLoungeFare:    intent.PricingSnapshot.TransitLoungeFare,
+			PostLoungeFare:       intent.PricingSnapshot.PostLoungeFare,
+			ReturnPreLoungeFare:  intent.PricingSnapshot.ReturnPreLoungeFare,
+			ReturnPostLoungeFare: intent.PricingSnapshot.ReturnPostLoungeFare,
+			BusAssistanceFare:    intent.PricingSnapshot.BusAssistanceFare,
+			Total:                intent.TotalAmount,
+			Currency:             intent.Currency,
+			DiscountApplied:      intent.PricingSnapshot.DiscountApplied,
 		},
 		ExpiresAt: intent.ExpiresAt,
 		IsExpired: intent.IsExpired(),
@@ -1367,6 +1832,13 @@ func (s *BookingOrchestratorService) GetIntentByPaymentUID(uid string) (*models.
 	return s.intentRepo.GetIntentByPaymentUID(uid)
 }
 
+// (duplicate method removed)
+
+// GetIntentByID retrieves an intent by its UUID
+func (s *BookingOrchestratorService) GetIntentByID(intentID uuid.UUID) (*models.BookingIntent, error) {
+	return s.intentRepo.GetIntentByID(intentID)
+}
+
 // ============================================================================
 // ADD LOUNGE TO EXISTING INTENT
 // ============================================================================
@@ -1386,6 +1858,8 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 	preTripLounge *models.LoungeIntentPayload,
 	transitLounge *models.LoungeIntentPayload,
 	postTripLounge *models.LoungeIntentPayload,
+	returnPreTripLounge *models.LoungeIntentPayload,
+	returnPostTripLounge *models.LoungeIntentPayload,
 ) (*models.BookingIntentResponse, error) {
 	// 1. Get and validate intent
 	intent, err := s.intentRepo.GetIntentByID(intentID)
@@ -1448,24 +1922,32 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 		return parsed
 	}
 
-	// 2. Calculate additional lounge fares
-	var preLoungeFare, transitLoungeFare, postLoungeFare float64
+	// 2. Price every lounge on the server, as CreateIntent does: the lounge must
+	// be approved and open, pre-orders must be its own products, and the app's
+	// prices are replaced with the lounge's. All lounges are checked before
+	// anything is held, so a refused lounge leaves no capacity hold behind.
+	for _, l := range []struct {
+		payload **models.LoungeIntentPayload
+		label   string
+	}{
+		{&preTripLounge, "pre_trip"},
+		{&transitLounge, "transit"},
+		{&postTripLounge, "post_trip"},
+		{&returnPreTripLounge, "return_pre_trip"},
+		{&returnPostTripLounge, "return_post_trip"},
+	} {
+		priced, priceErr := s.priceAddedLounge(*l.payload, intent.ID, l.label)
+		if priceErr != nil {
+			return nil, priceErr
+		}
+		*l.payload = priced
+	}
+
+	// 3. Hold capacity and take the fares calculated above
+	var preLoungeFare, transitLoungeFare, postLoungeFare, returnPreLoungeFare, returnPostLoungeFare float64
 
 	if preTripLounge != nil {
 		loungeID, _ := uuid.Parse(preTripLounge.LoungeID)
-
-		// 2.1 Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("pre-trip lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("pre-trip lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("pre-trip lounge is temporarily closed")
-		}
-
 		preLoungeFare = preTripLounge.TotalPrice
 		// Create lounge capacity hold using actual lounge date/time
 		expiresAt := time.Now().Add(s.config.IntentTTL)
@@ -1496,19 +1978,6 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 
 	if transitLounge != nil {
 		loungeID, _ := uuid.Parse(transitLounge.LoungeID)
-
-		// 2.2 Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("transit lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("transit lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("transit lounge is temporarily closed")
-		}
-
 		transitLoungeFare = transitLounge.TotalPrice
 		// Create lounge capacity hold using actual lounge date/time
 		expiresAt := time.Now().Add(s.config.IntentTTL)
@@ -1539,19 +2008,6 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 
 	if postTripLounge != nil {
 		loungeID, _ := uuid.Parse(postTripLounge.LoungeID)
-
-		// 2.3 Validate lounge status
-		lounge, err := s.loungeRepo.GetLoungeByID(loungeID)
-		if err != nil || lounge == nil {
-			return nil, fmt.Errorf("post-trip lounge not found")
-		}
-		if lounge.Status != "approved" {
-			return nil, fmt.Errorf("post-trip lounge is not available (status: %s)", lounge.Status)
-		}
-		if !lounge.IsOperational {
-			return nil, fmt.Errorf("post-trip lounge is temporarily closed")
-		}
-
 		postLoungeFare = postTripLounge.TotalPrice
 		// Create lounge capacity hold using actual lounge date/time
 		expiresAt := time.Now().Add(s.config.IntentTTL)
@@ -1580,44 +2036,205 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 		}
 	}
 
-	// 3. Update intent with lounge data
-	newTotal := intent.BusFare + preLoungeFare + transitLoungeFare + postLoungeFare
+	if returnPreTripLounge != nil {
+		loungeID, _ := uuid.Parse(returnPreTripLounge.LoungeID)
+		returnPreLoungeFare = returnPreTripLounge.TotalPrice
+		expiresAt := time.Now().Add(s.config.IntentTTL)
+
+		loungeDate := parseLoungeDate(returnPreTripLounge.Date)
+		checkInTime := returnPreTripLounge.CheckInTime
+		if checkInTime == "" {
+			checkInTime = "09:00"
+		}
+		checkOutTime := calculateCheckoutTime(checkInTime, returnPreTripLounge.PricingType)
+
+		hold := &models.LoungeCapacityHold{
+			ID:            uuid.New(),
+			LoungeID:      loungeID,
+			IntentID:      intent.ID,
+			Date:          loungeDate,
+			TimeSlotStart: checkInTime,
+			TimeSlotEnd:   checkOutTime,
+			GuestsCount:   returnPreTripLounge.GuestCount,
+			HeldUntil:     expiresAt,
+			Status:        "held",
+			CreatedAt:     time.Now(),
+		}
+		if err := s.intentRepo.CreateLoungeCapacityHold(hold); err != nil {
+			s.logger.WithError(err).Warn("Failed to create return pre-trip lounge hold")
+		}
+	}
+
+	if returnPostTripLounge != nil {
+		loungeID, _ := uuid.Parse(returnPostTripLounge.LoungeID)
+		returnPostLoungeFare = returnPostTripLounge.TotalPrice
+		expiresAt := time.Now().Add(s.config.IntentTTL)
+
+		loungeDate := parseLoungeDate(returnPostTripLounge.Date)
+		checkInTime := returnPostTripLounge.CheckInTime
+		if checkInTime == "" {
+			checkInTime = "09:00"
+		}
+		checkOutTime := calculateCheckoutTime(checkInTime, returnPostTripLounge.PricingType)
+
+		hold := &models.LoungeCapacityHold{
+			ID:            uuid.New(),
+			LoungeID:      loungeID,
+			IntentID:      intent.ID,
+			Date:          loungeDate,
+			TimeSlotStart: checkInTime,
+			TimeSlotEnd:   checkOutTime,
+			GuestsCount:   returnPostTripLounge.GuestCount,
+			HeldUntil:     expiresAt,
+			Status:        "held",
+			CreatedAt:     time.Now(),
+		}
+		if err := s.intentRepo.CreateLoungeCapacityHold(hold); err != nil {
+			s.logger.WithError(err).Warn("Failed to create return post-trip lounge hold")
+		}
+	}
+
+	// Calculate missing fares from previous state to not override them with 0
+	if preLoungeFare == 0 {
+		preLoungeFare = intent.PricingSnapshot.PreLoungeFare
+	}
+	if transitLoungeFare == 0 {
+		transitLoungeFare = intent.PricingSnapshot.TransitLoungeFare
+	}
+	if postLoungeFare == 0 {
+		postLoungeFare = intent.PricingSnapshot.PostLoungeFare
+	}
+	if returnPreLoungeFare == 0 {
+		returnPreLoungeFare = intent.PricingSnapshot.ReturnPreLoungeFare
+	}
+	if returnPostLoungeFare == 0 {
+		returnPostLoungeFare = intent.PricingSnapshot.ReturnPostLoungeFare
+	}
+
+	// 4. Update intent with lounge data
 	newExpiresAt := time.Now().Add(s.config.IntentTTL) // Extend the hold timer
 
+	// Prepare updated pricing snapshot. It is copied from the intent, so lines
+	// this call doesn't change (bus fare, discount, bus assistance) are kept.
+	updatedSnapshot := intent.PricingSnapshot
+	updatedSnapshot.PreLoungeFare = preLoungeFare
+	updatedSnapshot.TransitLoungeFare = transitLoungeFare
+	updatedSnapshot.PostLoungeFare = postLoungeFare
+	updatedSnapshot.ReturnPreLoungeFare = returnPreLoungeFare
+	updatedSnapshot.ReturnPostLoungeFare = returnPostLoungeFare
+	newTotal := updatedSnapshot.RecalculateTotal()
+	updatedSnapshot.Total = newTotal
+	updatedSnapshot.CalculatedAt = time.Now()
+
 	s.logger.WithFields(logrus.Fields{
-		"intent_id":           intent.ID,
-		"has_pre_lounge":      preTripLounge != nil,
-		"has_transit_lounge":  transitLounge != nil,
-		"has_post_lounge":     postTripLounge != nil,
-		"pre_lounge_fare":     preLoungeFare,
-		"transit_lounge_fare": transitLoungeFare,
-		"post_lounge_fare":    postLoungeFare,
-		"new_total":           newTotal,
+		"intent_id":              intent.ID,
+		"has_pre_lounge":         preTripLounge != nil,
+		"has_transit_lounge":     transitLounge != nil,
+		"has_post_lounge":        postTripLounge != nil,
+		"has_return_pre_lounge":  returnPreTripLounge != nil,
+		"has_return_post_lounge": returnPostTripLounge != nil,
+		"new_total":              newTotal,
 	}).Info("AddLoungeToIntent: Saving lounge data to intent")
 
-	err = s.intentRepo.AddLoungeToIntent(
-		intent.ID,
-		preTripLounge,
-		transitLounge,
-		postTripLounge,
-		preLoungeFare,
-		transitLoungeFare,
-		postLoungeFare,
-		newTotal,
-		newExpiresAt,
-	)
+	// Prepare new legs
+	var newLegs []models.BookingIntentLeg
+	maxSeq := 1
+	for _, leg := range intent.Legs {
+		if leg.SequenceOrder >= maxSeq {
+			maxSeq = leg.SequenceOrder + 1
+		}
+	}
+
+	if preTripLounge != nil {
+		loungeJson, _ := json.Marshal(preTripLounge)
+		newLegs = append(newLegs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePreOutbound,
+			LegIntent:       loungeJson,
+			Fare:            preTripLounge.TotalPrice,
+			SequenceOrder:   maxSeq,
+			CreatedAt:       time.Now(),
+		})
+		maxSeq++
+	}
+
+	if transitLounge != nil {
+		loungeJson, _ := json.Marshal(transitLounge)
+		newLegs = append(newLegs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeTransitLounge,
+			LegIntent:       loungeJson,
+			Fare:            transitLounge.TotalPrice,
+			SequenceOrder:   maxSeq,
+			CreatedAt:       time.Now(),
+		})
+		maxSeq++
+	}
+
+	if postTripLounge != nil {
+		loungeJson, _ := json.Marshal(postTripLounge)
+		newLegs = append(newLegs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePostOutbound,
+			LegIntent:       loungeJson,
+			Fare:            postTripLounge.TotalPrice,
+			SequenceOrder:   maxSeq,
+			CreatedAt:       time.Now(),
+		})
+		maxSeq++
+	}
+
+	if returnPreTripLounge != nil {
+		loungeJson, _ := json.Marshal(returnPreTripLounge)
+		newLegs = append(newLegs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePreReturn,
+			LegIntent:       loungeJson,
+			Fare:            returnPreTripLounge.TotalPrice,
+			SequenceOrder:   maxSeq,
+			CreatedAt:       time.Now(),
+		})
+		maxSeq++
+	}
+
+	if returnPostTripLounge != nil {
+		loungeJson, _ := json.Marshal(returnPostTripLounge)
+		newLegs = append(newLegs, models.BookingIntentLeg{
+			ID:              uuid.New(),
+			BookingIntentID: intent.ID,
+			LegType:         models.LegTypeLoungePostReturn,
+			LegIntent:       loungeJson,
+			Fare:            returnPostTripLounge.TotalPrice,
+			SequenceOrder:   maxSeq,
+			CreatedAt:       time.Now(),
+		})
+		maxSeq++
+	}
+
+	// Persist the changes to the database
+	err = s.intentRepo.UpdateIntentPricingAndLegs(intent.ID, newTotal, updatedSnapshot, newExpiresAt, newLegs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to update intent with lounges: %w", err)
 	}
 
+	// Also update the loaded intent so the response is correct
+	intent.TotalAmount = newTotal
+	intent.PricingSnapshot = updatedSnapshot
+	intent.ExpiresAt = newExpiresAt
+	intent.Legs = append(intent.Legs, newLegs...)
+
 	s.logger.WithField("intent_id", intent.ID).Info("AddLoungeToIntent: Lounge data saved successfully")
 
-	// 4. Extend seat holds to match new expiration
+	// 5. Extend seat holds to match new expiration
 	if err := s.intentRepo.ExtendSeatHolds(intent.ID, newExpiresAt); err != nil {
 		s.logger.WithError(err).Warn("Failed to extend seat holds")
 	}
 
-	// 5. Fetch updated intent and verify lounge data was saved
+	// 6. Fetch updated intent and verify lounge data was saved
 	updatedIntent, err := s.intentRepo.GetIntentByID(intent.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get updated intent: %w", err)
@@ -1627,21 +2244,21 @@ func (s *BookingOrchestratorService) AddLoungeToIntent(
 	verifyFields := logrus.Fields{
 		"intent_id":                 updatedIntent.ID,
 		"intent_type":               updatedIntent.IntentType,
-		"has_pre_lounge_intent":     updatedIntent.PreTripLoungeIntent != nil,
-		"has_transit_lounge_intent": updatedIntent.TransitLoungeIntent != nil,
-		"has_post_lounge_intent":    updatedIntent.PostTripLoungeIntent != nil,
-		"pre_lounge_fare":           updatedIntent.PreLoungeFare,
-		"transit_lounge_fare":       updatedIntent.TransitLoungeFare,
-		"post_lounge_fare":          updatedIntent.PostLoungeFare,
+		"has_pre_lounge_intent":     updatedIntent.GetPreTripLoungeIntent() != nil,
+		"has_transit_lounge_intent": updatedIntent.GetTransitLoungeIntent() != nil,
+		"has_post_lounge_intent":    updatedIntent.GetPostTripLoungeIntent() != nil,
+		"pre_lounge_fare":           updatedIntent.PricingSnapshot.PreLoungeFare,
+		"transit_lounge_fare":       updatedIntent.PricingSnapshot.TransitLoungeFare,
+		"post_lounge_fare":          updatedIntent.PricingSnapshot.PostLoungeFare,
 		"total_amount":              updatedIntent.TotalAmount,
 	}
 	// Add lounge IDs if present for confirmation
-	if updatedIntent.PreTripLoungeIntent != nil {
-		verifyFields["pre_lounge_id"] = updatedIntent.PreTripLoungeIntent.LoungeID
-		verifyFields["pre_lounge_name"] = updatedIntent.PreTripLoungeIntent.LoungeName
+	if updatedIntent.GetPreTripLoungeIntent() != nil {
+		verifyFields["pre_lounge_id"] = updatedIntent.GetPreTripLoungeIntent().LoungeID
+		verifyFields["pre_lounge_name"] = updatedIntent.GetPreTripLoungeIntent().LoungeName
 	}
-	if updatedIntent.PostTripLoungeIntent != nil {
-		verifyFields["post_lounge_id"] = updatedIntent.PostTripLoungeIntent.LoungeID
+	if updatedIntent.GetPostTripLoungeIntent() != nil {
+		verifyFields["post_lounge_id"] = updatedIntent.GetPostTripLoungeIntent().LoungeID
 	}
 	s.logger.WithFields(verifyFields).Info("AddLoungeToIntent: Verified saved intent data")
 
@@ -1705,18 +2322,22 @@ func (s *BookingOrchestratorService) buildIntentResponse(intent *models.BookingI
 		IntentID: intent.ID,
 		Status:   string(intent.Status),
 		PriceBreakdown: models.PriceBreakdown{
-			BusFare:           intent.BusFare,
-			ReturnBusFare:     intent.PricingSnapshot.ReturnBusFare,
-			PreLoungeFare:     intent.PreLoungeFare,
-			TransitLoungeFare: intent.TransitLoungeFare,
-			PostLoungeFare:    intent.PostLoungeFare,
-			Total:             intent.TotalAmount,
-			Currency:          intent.Currency,
+			BusFare:              intent.PricingSnapshot.BusFare,
+			ReturnBusFare:        intent.PricingSnapshot.ReturnBusFare,
+			PreLoungeFare:        intent.PricingSnapshot.PreLoungeFare,
+			TransitLoungeFare:    intent.PricingSnapshot.TransitLoungeFare,
+			PostLoungeFare:       intent.PricingSnapshot.PostLoungeFare,
+			ReturnPreLoungeFare:  intent.PricingSnapshot.ReturnPreLoungeFare,
+			ReturnPostLoungeFare: intent.PricingSnapshot.ReturnPostLoungeFare,
+			BusAssistanceFare:    intent.PricingSnapshot.BusAssistanceFare,
+			Total:                intent.TotalAmount,
+			Currency:             intent.Currency,
+			DiscountApplied:      intent.PricingSnapshot.DiscountApplied,
 		},
 		ExpiresAt:                 intent.ExpiresAt,
 		TTLSeconds:                ttl,
-		SeatAvailabilityChecked:   intent.BusIntent != nil,
-		LoungeAvailabilityChecked: intent.PreTripLoungeIntent != nil || intent.TransitLoungeIntent != nil || intent.PostTripLoungeIntent != nil,
+		SeatAvailabilityChecked:   intent.GetBusIntent() != nil,
+		LoungeAvailabilityChecked: intent.GetPreTripLoungeIntent() != nil || intent.GetTransitLoungeIntent() != nil || intent.GetPostTripLoungeIntent() != nil || intent.GetReturnPreTripLoungeIntent() != nil || intent.GetReturnPostTripLoungeIntent() != nil,
 	}
 }
 
@@ -1727,129 +2348,90 @@ func (s *BookingOrchestratorService) buildConfirmResponse(intent *models.Booking
 	}
 
 	s.logger.WithFields(logrus.Fields{
-		"intent_id":                 intent.ID,
-		"bus_booking_id":            intent.BusBookingID,
-		"pre_lounge_booking_id":     intent.PreLoungeBookingID,
-		"transit_lounge_booking_id": intent.TransitLoungeBookingID,
-		"post_lounge_booking_id":    intent.PostLoungeBookingID,
-	}).Info("Building confirm response with booking IDs")
+		"intent_id": intent.ID,
+	}).Info("Building confirm response")
 
-	// Get bus booking details
-	if intent.BusBookingID != nil {
-		busBooking, err := s.appBookingRepo.GetBusBookingByID(intent.BusBookingID.String())
-		if err != nil {
-			s.logger.WithFields(logrus.Fields{
-				"error":          err.Error(),
-				"bus_booking_id": intent.BusBookingID,
-			}).Error("Failed to get bus booking for confirm response")
-		} else if busBooking != nil {
-			// Get master booking for reference
-			masterBooking, masterErr := s.appBookingRepo.GetBookingByID(busBooking.BookingID)
-			if masterErr != nil {
-				s.logger.WithError(masterErr).Error("Failed to get master booking")
-			} else if masterBooking != nil {
-				response.BusBooking = &models.ConfirmedBusBooking{
-					ID:          uuid.MustParse(busBooking.ID),
-					Reference:   masterBooking.BookingReference,
-					TotalAmount: busBooking.TotalFare,
+	masterBooking, err := s.appBookingRepo.GetBookingByIntentID(intent.ID.String())
+	if err == nil && masterBooking != nil {
+		response.MasterReference = masterBooking.BookingReference
+
+		// Bus booking (if present)
+		if masterBooking.BusBooking != nil {
+			busUUID, _ := uuid.Parse(masterBooking.BusBooking.ID)
+			qr := masterBooking.BookingReference
+			if masterBooking.QRCodeData != nil && *masterBooking.QRCodeData != "" {
+				qr = *masterBooking.QRCodeData
+			}
+			response.BusBooking = &models.ConfirmedBusBooking{
+				ID:          busUUID,
+				Reference:   masterBooking.BookingReference,
+				QRCode:      qr,
+				TotalAmount: masterBooking.BusBooking.TotalFare,
+				IsReturn:    masterBooking.BusBooking.IsReturn,
+			}
+		}
+
+		// Lounge bookings
+		for _, lb := range masterBooking.LoungeBookings {
+			lbTotal, _ := strconv.ParseFloat(lb.TotalAmount, 64)
+			var lID *uuid.UUID
+			if lb.LoungeID != uuid.Nil {
+				lIDCopy := lb.LoungeID
+				lID = &lIDCopy
+			}
+
+			// Format lightweight QR payload:
+			// {"type":"lounge_booking","booking_reference":"BL-...","master_reference":"MB-..."}
+			qrPayload := map[string]string{
+				"type":              "lounge_booking",
+				"booking_reference": lb.BookingReference,
+				"master_reference":  masterBooking.BookingReference,
+			}
+			qrBytes, _ := json.Marshal(qrPayload)
+			qrStr := string(qrBytes)
+
+			confirmedLounge := &models.ConfirmedLoungeBooking{
+				ID:          lb.ID,
+				Reference:   lb.BookingReference,
+				QRCode:      &qrStr,
+				TotalAmount: lbTotal,
+				LoungeID:    lID,
+				LoungeName:  lb.LoungeName,
+			}
+
+			switch lb.BookingType {
+			case models.LoungeBookingPreTrip, models.LoungeBookingStandalone:
+				if response.PreLoungeBooking == nil {
+					response.PreLoungeBooking = confirmedLounge
 				}
-				if busBooking.QRCodeData != nil {
-					response.BusBooking.QRCode = *busBooking.QRCodeData
+			case "transit":
+				if response.TransitLoungeBooking == nil {
+					response.TransitLoungeBooking = confirmedLounge
 				}
-				response.MasterReference = masterBooking.BookingReference
-				s.logger.WithFields(logrus.Fields{
-					"bus_ref": masterBooking.BookingReference,
-					"has_qr":  busBooking.QRCodeData != nil,
-				}).Info("Bus booking added to confirm response")
+			case models.LoungeBookingPostTrip:
+				if response.PostLoungeBooking == nil {
+					response.PostLoungeBooking = confirmedLounge
+				}
+			case "return_pre_trip":
+				if response.ReturnPreLoungeBooking == nil {
+					response.ReturnPreLoungeBooking = confirmedLounge
+				}
+			case "return_post_trip":
+				if response.ReturnPostLoungeBooking == nil {
+					response.ReturnPostLoungeBooking = confirmedLounge
+				}
+			default:
+				if response.PreLoungeBooking == nil {
+					response.PreLoungeBooking = confirmedLounge
+				}
 			}
 		}
 	}
 
-	// Get pre-lounge booking details
-	if intent.PreLoungeBookingID != nil {
-		s.logger.WithField("lounge_booking_id", intent.PreLoungeBookingID.String()).Info("Fetching pre-lounge booking details")
-		loungeBooking, err := s.loungeBookingRepo.GetLoungeBookingByID(*intent.PreLoungeBookingID)
-		if err != nil {
-			s.logger.WithFields(logrus.Fields{
-				"error":             fmt.Sprintf("%v", err),
-				"lounge_booking_id": intent.PreLoungeBookingID.String(),
-			}).Error("Failed to get pre-lounge booking for confirm response")
-		} else if loungeBooking == nil {
-			s.logger.WithField("lounge_booking_id", intent.PreLoungeBookingID.String()).Warn("Pre-lounge booking not found in database despite having ID")
-		} else {
-			response.PreLoungeBooking = &models.ConfirmedLoungeBooking{
-				ID:        loungeBooking.ID,
-				Reference: loungeBooking.BookingReference,
-			}
-			if loungeBooking.QRCodeData != nil {
-				response.PreLoungeBooking.QRCode = loungeBooking.QRCodeData
-			}
-			s.logger.WithFields(logrus.Fields{
-				"pre_lounge_ref": loungeBooking.BookingReference,
-				"has_qr_code":    loungeBooking.QRCodeData != nil,
-			}).Info("Pre-lounge booking added to confirm response")
-		}
+	// Fallback if master reference is still empty: check pre-lounge booking or intent
+	if response.MasterReference == "" && response.PreLoungeBooking != nil {
+		response.MasterReference = response.PreLoungeBooking.Reference
 	}
-
-	// Get transit-lounge booking details
-	if intent.TransitLoungeBookingID != nil {
-		s.logger.WithField("lounge_booking_id", intent.TransitLoungeBookingID.String()).Info("Fetching transit-lounge booking details")
-		loungeBooking, err := s.loungeBookingRepo.GetLoungeBookingByID(*intent.TransitLoungeBookingID)
-		if err != nil {
-			s.logger.WithFields(logrus.Fields{
-				"error":             fmt.Sprintf("%v", err),
-				"lounge_booking_id": intent.TransitLoungeBookingID.String(),
-			}).Error("Failed to get transit-lounge booking for confirm response")
-		} else if loungeBooking == nil {
-			s.logger.WithField("lounge_booking_id", intent.TransitLoungeBookingID.String()).Warn("Transit-lounge booking not found in database despite having ID")
-		} else {
-			response.TransitLoungeBooking = &models.ConfirmedLoungeBooking{
-				ID:        loungeBooking.ID,
-				Reference: loungeBooking.BookingReference,
-			}
-			if loungeBooking.QRCodeData != nil {
-				response.TransitLoungeBooking.QRCode = loungeBooking.QRCodeData
-			}
-			s.logger.WithFields(logrus.Fields{
-				"transit_lounge_ref": loungeBooking.BookingReference,
-				"has_qr_code":        loungeBooking.QRCodeData != nil,
-			}).Info("Transit-lounge booking added to confirm response")
-		}
-	}
-
-	// Get post-lounge booking details
-	if intent.PostLoungeBookingID != nil {
-		s.logger.WithField("lounge_booking_id", intent.PostLoungeBookingID.String()).Info("Fetching post-lounge booking details")
-		loungeBooking, err := s.loungeBookingRepo.GetLoungeBookingByID(*intent.PostLoungeBookingID)
-		if err != nil {
-			s.logger.WithFields(logrus.Fields{
-				"error":             fmt.Sprintf("%v", err),
-				"lounge_booking_id": intent.PostLoungeBookingID.String(),
-			}).Error("Failed to get post-lounge booking for confirm response")
-		} else if loungeBooking == nil {
-			s.logger.WithField("lounge_booking_id", intent.PostLoungeBookingID.String()).Warn("Post-lounge booking not found in database despite having ID")
-		} else {
-			response.PostLoungeBooking = &models.ConfirmedLoungeBooking{
-				ID:        loungeBooking.ID,
-				Reference: loungeBooking.BookingReference,
-			}
-			if loungeBooking.QRCodeData != nil {
-				response.PostLoungeBooking.QRCode = loungeBooking.QRCodeData
-			}
-			s.logger.WithFields(logrus.Fields{
-				"post_lounge_ref": loungeBooking.BookingReference,
-				"has_qr_code":     loungeBooking.QRCodeData != nil,
-			}).Info("Post-lounge booking added to confirm response")
-		}
-	}
-
-	s.logger.WithFields(logrus.Fields{
-		"has_bus_booking":    response.BusBooking != nil,
-		"has_pre_lounge":     response.PreLoungeBooking != nil,
-		"has_transit_lounge": response.TransitLoungeBooking != nil,
-		"has_post_lounge":    response.PostLoungeBooking != nil,
-		"master_reference":   response.MasterReference,
-	}).Info("Confirm response built successfully")
 
 	return response
 }
@@ -1887,4 +2469,247 @@ func (s *BookingOrchestratorService) buildPartialAvailabilityError(
 // GetIntentsByUser retrieves all intents for a user with pagination
 func (s *BookingOrchestratorService) GetIntentsByUser(userID uuid.UUID, limit, offset int) ([]*models.BookingIntent, error) {
 	return s.intentRepo.GetIntentsByUserID(userID, limit, offset)
+}
+
+// AddTransportToBooking creates a transport booking and handles its payment initiation
+// Returns a map with payment redirect data or direct success message
+func (s *BookingOrchestratorService) AddTransportToBooking(
+	userID string,
+	masterBookingID *string,
+	loungeBookingID *string,
+	req *models.AddTransportRequest,
+) (map[string]interface{}, error) {
+	s.logger.WithFields(logrus.Fields{
+		"user_id":         userID,
+		"master_id":       masterBookingID,
+		"lounge_id":       loungeBookingID,
+		"payment_method":  req.PaymentMethod,
+		"transport_price": req.TransportPrice,
+	}).Info("Adding transport to booking")
+
+	// 1. Create the transport booking record
+	transportDate, err := time.Parse("2006-01-02", req.TransportDate)
+	if err != nil {
+		return nil, fmt.Errorf("invalid transport_date format: %v", err)
+	}
+
+	timeStr := req.TransportTime
+	if strings.Contains(timeStr, "T") {
+		parts := strings.Split(timeStr, "T")
+		if len(parts) == 2 && len(parts[1]) >= 5 {
+			timeStr = parts[1][:5]
+		}
+	}
+	transportTime, err := time.Parse("15:04", timeStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid transport_time format: %v", err)
+	}
+
+	// Combine date and time
+	combinedTime := time.Date(transportDate.Year(), transportDate.Month(), transportDate.Day(),
+		transportTime.Hour(), transportTime.Minute(), 0, 0, time.UTC)
+
+	bookingID := uuid.New().String()
+	cancellationReason := ""
+	refundStatus := ""
+
+	if masterBookingID == nil && req.MasterBookingID != "" {
+		masterBookingID = &req.MasterBookingID
+	}
+	if masterBookingID == nil && loungeBookingID != nil {
+		if lUUID, parseErr := uuid.Parse(*loungeBookingID); parseErr == nil {
+			if lb, err := s.loungeBookingRepo.GetLoungeBookingByID(lUUID); err == nil && lb != nil && lb.MasterBookingID != nil {
+				mID := lb.MasterBookingID.String()
+				masterBookingID = &mID
+			}
+		}
+	}
+
+	var targetLoungeID *string
+	if req.LoungeID != "" {
+		targetLoungeID = &req.LoungeID
+	} else if loungeBookingID != nil && *loungeBookingID != "" {
+		if lUUID, parseErr := uuid.Parse(*loungeBookingID); parseErr == nil {
+			if lb, err := s.loungeBookingRepo.GetLoungeBookingByID(lUUID); err == nil && lb != nil && lb.LoungeID != uuid.Nil {
+				pLoungeID := lb.LoungeID.String()
+				targetLoungeID = &pLoungeID
+			}
+		}
+		if targetLoungeID == nil {
+			targetLoungeID = loungeBookingID
+		}
+	} else if req.LoungeBookingID != "" {
+		if lUUID, parseErr := uuid.Parse(req.LoungeBookingID); parseErr == nil {
+			if lb, err := s.loungeBookingRepo.GetLoungeBookingByID(lUUID); err == nil && lb != nil && lb.LoungeID != uuid.Nil {
+				pLoungeID := lb.LoungeID.String()
+				targetLoungeID = &pLoungeID
+			}
+		}
+		if targetLoungeID == nil {
+			targetLoungeID = &req.LoungeBookingID
+		}
+	}
+
+	// If targetLoungeID is still missing but we have masterBookingID, find the corresponding lounge booking
+	if targetLoungeID == nil && masterBookingID != nil {
+		if mUUID, parseErr := uuid.Parse(*masterBookingID); parseErr == nil {
+			if lbs, err := s.loungeBookingRepo.GetLoungeBookingsByBookingID(mUUID.String()); err == nil {
+				targetType := "pre_trip"
+				if req.LoungeTransportType != "" {
+					targetType = req.LoungeTransportType
+				} else if !req.IsPreTrip {
+					targetType = "post_trip"
+				}
+				for _, lb := range lbs {
+					if string(lb.BookingType) == targetType || (targetType == "pre_trip" && string(lb.BookingType) == "standalone") {
+						pLoungeID := lb.LoungeID.String()
+						targetLoungeID = &pLoungeID
+						break
+					}
+				}
+			}
+		}
+	}
+
+	var loungeTransportType *string
+	if req.LoungeTransportType != "" {
+		loungeTransportType = &req.LoungeTransportType
+	} else if req.IsPreTrip {
+		pre := "pre_trip"
+		loungeTransportType = &pre
+	} else {
+		post := "post_trip"
+		loungeTransportType = &post
+	}
+
+	// Generate Invoice ID (max 20 characters for PAYable: TRP- + 12 chars = 16 chars)
+	invoiceID := fmt.Sprintf("TRP-%s", bookingID[0:12])
+
+	transportBooking := &models.TransportBooking{
+		ID:                       bookingID,
+		BookingID:                masterBookingID,
+		UserID:                   userID,
+		LoungeID:                 targetLoungeID,
+		PickupLocationID:         &req.PickupLocationID,
+		VehicleType:              req.VehicleType,
+		VehicleQuantity:          req.VehicleQuantity,
+		TransportPrice:           req.TransportPrice,
+		TransportDate:            transportDate,
+		TransportTime:            combinedTime,
+		EstimatedDurationMinutes: &req.EstimatedDurationMinutes,
+		Status:                   models.TransportBookingPending,
+		PaymentStatus:            models.TransportPaymentPending,
+		BookingReference:         invoiceID,
+		PaymentReference:         &invoiceID,
+		LoungeTransportType:      loungeTransportType,
+		CancellationReason:       &cancellationReason,
+		RefundStatus:             &refundStatus,
+		RefundAmount:             0,
+	}
+
+	// 2. Handle Payment Logic
+	if req.PaymentMethod == "wallet" {
+		// Quick Wallet Deduction
+		wallet, err := s.walletService.GetWalletData(uuid.MustParse(userID))
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch wallet: %v", err)
+		}
+
+		var balance float64
+		var foundBalance bool
+		if wMap, ok := wallet["wallet"].(map[string]interface{}); ok {
+			if b, ok := wMap["balance"].(float64); ok {
+				balance = b
+				foundBalance = true
+			}
+		}
+		if !foundBalance {
+			if b, ok := wallet["balance"].(float64); ok {
+				balance = b
+				foundBalance = true
+			}
+		}
+
+		if foundBalance && balance < req.TransportPrice {
+			return nil, fmt.Errorf("insufficient wallet balance")
+		}
+
+		err = s.walletService.DeductBalance(
+			uuid.MustParse(userID),
+			req.TransportPrice,
+			bookingID,
+			"Transport Addon Payment",
+		)
+		if err != nil {
+			return nil, fmt.Errorf("wallet deduction failed: %v", err)
+		}
+
+		transportBooking.Status = models.TransportBookingConfirmed
+		transportBooking.PaymentStatus = models.TransportPaymentPaid
+
+		err = s.transportBookingRepo.CreateTransportBooking(transportBooking)
+		if err != nil {
+			return nil, fmt.Errorf("failed to save transport booking: %v", err)
+		}
+
+		return map[string]interface{}{
+			"message":      "Transport booked and paid successfully via wallet",
+			"transport_id": bookingID,
+			"status":       "paid",
+		}, nil
+
+	} else if req.PaymentMethod == "card" || req.PaymentMethod == "card_on_delivery" || req.PaymentMethod == "payment_gateway" {
+		// Assume PAYable for online payment
+		err = s.transportBookingRepo.CreateTransportBooking(transportBooking)
+		if err != nil {
+			return nil, fmt.Errorf("failed to save transport booking: %v", err)
+		}
+
+		// Initiate PAYable Request
+		payResp, err := s.payableService.InitiatePayment(&InitiatePaymentParams{
+			InvoiceID:        invoiceID,
+			Amount:           fmt.Sprintf("%.2f", req.TransportPrice),
+			CurrencyCode:     "LKR",
+			CustomerName:     req.PassengerName,
+			CustomerPhone:    req.PassengerPhone,
+			CustomerEmail:    "customer@smarttransit.lk",
+			OrderDescription: "Transport Addon",
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to initiate payment gateway: %v", err)
+		}
+
+		return map[string]interface{}{
+			"message":           "Payment initiated",
+			"transport_id":      bookingID,
+			"status":            "pending",
+			"payment_url":       payResp.PaymentPage,
+			"payment_reference": invoiceID,
+		}, nil
+	}
+
+	// Default: Cash or other deferred payments
+	transportBooking.Status = models.TransportBookingPending
+	// The driver/app handles actual completion of cash payment.
+
+	err = s.transportBookingRepo.CreateTransportBooking(transportBooking)
+	if err != nil {
+		return nil, fmt.Errorf("failed to save transport booking: %v", err)
+	}
+
+	return map[string]interface{}{
+		"message":      "Transport booked via cash/default successfully",
+		"transport_id": bookingID,
+		"status":       "pending",
+	}, nil
+}
+
+// ConfirmTransportPayment confirms a transport booking payment by transport ID
+func (s *BookingOrchestratorService) ConfirmTransportPayment(transportID string, paymentRef string) error {
+	return s.transportBookingRepo.ConfirmTransportPayment(transportID, paymentRef)
+}
+
+// ConfirmTransportPaymentByRef confirms a transport booking payment by booking_reference
+func (s *BookingOrchestratorService) ConfirmTransportPaymentByRef(reference string, paymentRef string) error {
+	return s.transportBookingRepo.ConfirmTransportPaymentByRef(reference, paymentRef)
 }

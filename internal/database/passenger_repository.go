@@ -85,7 +85,49 @@ func (r *PassengerRepository) GetPassengerByUserID(userID uuid.UUID) (*models.Pa
 	return &passenger, nil
 }
 
-// GetPassengerByID retrieves a passenger by ID
+// GetUserPhone fetches the phone number for a given user ID from the users table.
+// Used by the low-balance notification system without loading the full passenger struct.
+func (r *PassengerRepository) GetUserPhone(userID uuid.UUID) (string, error) {
+	var phone string
+	err := r.db.QueryRow(
+		"SELECT phone FROM users WHERE id = $1",
+		userID,
+	).Scan(&phone)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to get user phone: %w", err)
+	}
+	return phone, nil
+}
+
+// GetUserEmailAndGender fetches the email and gender from the users table.
+func (r *PassengerRepository) GetUserEmailAndGender(userID uuid.UUID) (*string, *string, error) {
+	var email, gender sql.NullString
+	err := r.db.QueryRow(
+		"SELECT email, gender FROM users WHERE id = $1",
+		userID,
+	).Scan(&email, &gender)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("failed to get user email and gender: %w", err)
+	}
+
+	var emailPtr, genderPtr *string
+	if email.Valid && email.String != "" {
+		emailPtr = &email.String
+	}
+	if gender.Valid && gender.String != "" {
+		genderPtr = &gender.String
+	}
+
+	return emailPtr, genderPtr, nil
+}
+
 func (r *PassengerRepository) GetPassengerByID(id uuid.UUID) (*models.Passenger, error) {
 	var passenger models.Passenger
 
@@ -284,8 +326,28 @@ func (r *PassengerRepository) IncrementTotalTrips(userID uuid.UUID) error {
 	return nil
 }
 
-// AddLoyaltyPoints adds loyalty points to passenger
-func (r *PassengerRepository) AddLoyaltyPoints(userID uuid.UUID, points int) error {
+// AddLoyaltyPoints adds loyalty points to passenger and logs it to the ledger
+func (r *PassengerRepository) AddLoyaltyPoints(userID uuid.UUID, points int, bookingRef string) error {
+	// 1. Ensure the ledger table exists & grant access
+	_, _ = r.db.Exec(`
+		CREATE TABLE IF NOT EXISTS passenger_loyalty_ledger (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			user_id UUID NOT NULL,
+			booking_id VARCHAR(255) NOT NULL,
+			points INT NOT NULL,
+			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+		);
+		ALTER TABLE passenger_loyalty_ledger ALTER COLUMN booking_id TYPE VARCHAR(255) USING booking_id::text;
+		GRANT ALL ON TABLE passenger_loyalty_ledger TO anon, authenticated, service_role, postgres;
+	`)
+
+	// 2. Ensure passenger record exists for this user
+	_, _, err := r.GetOrCreatePassenger(userID)
+	if err != nil {
+		fmt.Printf("Warning: GetOrCreatePassenger in AddLoyaltyPoints error: %v\n", err)
+	}
+
+	// 3. Add points to passenger
 	query := `
 		UPDATE passengers
 		SET loyalty_points = loyalty_points + $1,
@@ -293,9 +355,19 @@ func (r *PassengerRepository) AddLoyaltyPoints(userID uuid.UUID, points int) err
 		WHERE user_id = $3
 	`
 
-	_, err := r.db.Exec(query, points, time.Now(), userID)
+	_, err = r.db.Exec(query, points, time.Now(), userID)
 	if err != nil {
 		return fmt.Errorf("failed to add loyalty points: %w", err)
+	}
+
+	// 4. Insert ledger record for Flutter app visualization
+	insertLedger := `
+		INSERT INTO passenger_loyalty_ledger (user_id, booking_id, points)
+		VALUES ($1, $2, $3)
+	`
+	_, err = r.db.Exec(insertLedger, userID, bookingRef, points)
+	if err != nil {
+		return fmt.Errorf("failed to log loyalty transaction to ledger: %w", err)
 	}
 
 	return nil
@@ -388,4 +460,28 @@ func (r *PassengerRepository) IsPassengerProfileComplete(userID uuid.UUID) (bool
 	}
 
 	return profileCompleted, nil
+}
+
+// GetLoyaltyPoints retrieves the highest loyalty points for a user between passengers table and ledger
+func (r *PassengerRepository) GetLoyaltyPoints(userID uuid.UUID) (int, error) {
+	var points int
+	query := `
+		SELECT GREATEST(
+			COALESCE((SELECT loyalty_points FROM passengers WHERE user_id = $1), 0),
+			COALESCE((SELECT SUM(points) FROM passenger_loyalty_ledger WHERE user_id = $1), 0)
+		)
+	`
+	err := r.db.QueryRow(query, userID).Scan(&points)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return 0, nil
+		}
+		// Fallback to checking passengers table directly
+		passenger, pErr := r.GetPassengerByUserID(userID)
+		if pErr == nil && passenger != nil {
+			return passenger.LoyaltyPoints, nil
+		}
+		return 0, nil
+	}
+	return points, nil
 }

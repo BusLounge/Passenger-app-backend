@@ -12,6 +12,7 @@ import (
 	"github.com/smarttransit/sms-auth-backend/internal/database"
 	"github.com/smarttransit/sms-auth-backend/internal/middleware"
 	"github.com/smarttransit/sms-auth-backend/internal/models"
+	"github.com/smarttransit/sms-auth-backend/internal/services"
 )
 
 // LoungeBookingHandler handles lounge booking-related HTTP requests
@@ -19,6 +20,8 @@ type LoungeBookingHandler struct {
 	bookingRepo     *database.LoungeBookingRepository
 	loungeRepo      *database.LoungeRepository
 	loungeOwnerRepo *database.LoungeOwnerRepository
+	staffRepo       *database.LoungeStaffRepository
+	walletService   *services.WalletService
 }
 
 // NewLoungeBookingHandler creates a new lounge booking handler
@@ -26,12 +29,24 @@ func NewLoungeBookingHandler(
 	bookingRepo *database.LoungeBookingRepository,
 	loungeRepo *database.LoungeRepository,
 	loungeOwnerRepo *database.LoungeOwnerRepository,
+	walletService *services.WalletService,
 ) *LoungeBookingHandler {
 	return &LoungeBookingHandler{
 		bookingRepo:     bookingRepo,
 		loungeRepo:      loungeRepo,
 		loungeOwnerRepo: loungeOwnerRepo,
+		walletService:   walletService,
 	}
+}
+
+// SetStaffRepository sets the staff repository for the handler
+func (h *LoungeBookingHandler) SetStaffRepository(sr *database.LoungeStaffRepository) {
+	h.staffRepo = sr
+}
+
+// SetWalletService sets the wallet service for the handler
+func (h *LoungeBookingHandler) SetWalletService(ws *services.WalletService) {
+	h.walletService = ws
 }
 
 // ============================================================================
@@ -708,7 +723,6 @@ func (h *LoungeBookingHandler) GetLoungeRecommendationStats(c *gin.Context) {
 	})
 }
 
-
 // CreateLoungeBooking handles POST /api/v1/lounge-bookings
 func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 	userCtx, exists := middleware.GetUserContext(c)
@@ -815,8 +829,6 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 	booking.LoungeAddress.String = lounge.Address
 	booking.LoungeAddress.Valid = true
 
-
-
 	// Handle scheduled departure
 	if req.ScheduledDeparture != nil {
 		scheduledDeparture, err := time.Parse(time.RFC3339, *req.ScheduledDeparture)
@@ -826,11 +838,21 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 		}
 	}
 
-	// Handle bus booking ID for pre_trip/post_trip
+	// Handle master booking ID and bus booking ID for pre_trip/post_trip
+	if req.MasterBookingID != nil {
+		masterID, err := uuid.Parse(*req.MasterBookingID)
+		if err == nil {
+			booking.MasterBookingID = &masterID
+		}
+	}
 	if req.BusBookingID != nil {
 		busBookingID, err := uuid.Parse(*req.BusBookingID)
 		if err == nil {
 			booking.BusBookingID = &busBookingID
+			if booking.MasterBookingID == nil {
+				// If master_booking_id was not provided, busBookingID from frontend often carries the master booking ID
+				booking.MasterBookingID = &busBookingID
+			}
 		}
 	}
 
@@ -839,7 +861,6 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 		booking.SpecialRequests.String = *req.SpecialRequests
 		booking.SpecialRequests.Valid = true
 	}
-
 
 	// Handle promo code
 	if req.PromoCode != nil {
@@ -896,7 +917,7 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 		unitPrice := product.Price
 		// Parse price and calculate total (simplified - proper decimal handling recommended)
 		var priceFloat float64
-		_, _ = strconv.ParseFloat(unitPrice, 64)
+		priceFloat, _ = strconv.ParseFloat(unitPrice, 64)
 		totalFloat := priceFloat * float64(po.Quantity)
 		preOrderTotal += totalFloat
 
@@ -917,7 +938,7 @@ func (h *LoungeBookingHandler) CreateLoungeBooking(c *gin.Context) {
 	var basePriceFloat, discountFloat float64
 	basePriceFloat, _ = strconv.ParseFloat(basePrice, 64)
 	discountFloat, _ = strconv.ParseFloat(booking.DiscountAmount, 64)
-	
+
 	totalAmount := basePriceFloat + preOrderTotal - discountFloat
 	booking.TotalAmount = strconv.FormatFloat(totalAmount, 'f', 2, 64)
 
@@ -1124,11 +1145,67 @@ func (h *LoungeBookingHandler) GetLoungeBookingByReference(c *gin.Context) {
 		return
 	}
 
-	// Check ownership
+	// Check ownership / authorization
 	if booking.UserID != userCtx.UserID {
-		owner, _ := h.loungeOwnerRepo.GetLoungeOwnerByUserID(userCtx.UserID)
-		lounge, _ := h.loungeRepo.GetLoungeByID(booking.LoungeID)
-		if owner == nil || lounge == nil || lounge.LoungeOwnerID != owner.ID {
+		authorizedLoungeIDs := make(map[uuid.UUID]bool)
+		if owner, oErr := h.loungeOwnerRepo.GetLoungeOwnerByUserID(userCtx.UserID); oErr == nil && owner != nil {
+			if ownerLounges, lErr := h.loungeRepo.GetLoungesByOwnerID(owner.ID); lErr == nil {
+				for _, ol := range ownerLounges {
+					authorizedLoungeIDs[ol.ID] = true
+				}
+			}
+		}
+		if h.staffRepo != nil {
+			if staff, sErr := h.staffRepo.GetStaffByUserID(userCtx.UserID); sErr == nil && staff != nil && staff.EmploymentStatus == models.LoungeStaffEmploymentActive {
+				authorizedLoungeIDs[staff.LoungeID] = true
+			}
+		}
+
+		if len(authorizedLoungeIDs) > 0 {
+			// If user is owner/staff of the sibling booking rather than primary, or if primary is already checked in/completed
+			needsSwap := !authorizedLoungeIDs[booking.LoungeID]
+			if !needsSwap && (booking.Status == models.LoungeBookingStatusCheckedIn || booking.Status == models.LoungeBookingStatusCompleted) {
+				for _, rel := range booking.RelatedBookings {
+					if authorizedLoungeIDs[rel.LoungeID] && rel.Status == models.LoungeBookingStatusConfirmed {
+						needsSwap = true
+						break
+					}
+				}
+			}
+
+			if needsSwap && len(booking.RelatedBookings) > 0 {
+				for i, rel := range booking.RelatedBookings {
+					if authorizedLoungeIDs[rel.LoungeID] {
+						orig := *booking
+						origRelated := booking.RelatedBookings
+						allLounges := booking.AllLounges
+						loungeBookings := booking.LoungeBookings
+						masterRef := booking.MasterReference
+
+						if newPrimary, pErr := h.bookingRepo.GetLoungeBookingByID(rel.ID); pErr == nil && newPrimary != nil {
+							booking = newPrimary
+							var newRelated []models.LoungeBooking
+							orig.RelatedBookings = nil
+							orig.LoungeBookings = nil
+							orig.AllLounges = nil
+							newRelated = append(newRelated, orig)
+							for j, other := range origRelated {
+								if j != i && other.ID != booking.ID {
+									newRelated = append(newRelated, other)
+								}
+							}
+							booking.RelatedBookings = newRelated
+							booking.LoungeBookings = loungeBookings
+							booking.AllLounges = allLounges
+							booking.MasterReference = masterRef
+							break
+						}
+					}
+				}
+			}
+		}
+
+		if !authorizedLoungeIDs[booking.LoungeID] {
 			c.JSON(http.StatusForbidden, ErrorResponse{
 				Error:   "forbidden",
 				Message: "Not authorized to view this booking",
@@ -1200,7 +1277,8 @@ func (h *LoungeBookingHandler) CancelLoungeBooking(c *gin.Context) {
 		reason = nil
 	}
 
-	if err := h.bookingRepo.CancelLoungeBooking(bookingID, reason); err != nil {
+	assistanceCancelled, err := h.bookingRepo.CancelLoungeBooking(bookingID, userCtx.UserID, reason)
+	if err != nil {
 		log.Printf("ERROR: Failed to cancel lounge booking: %v", err)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "cancel_failed",
@@ -1210,8 +1288,9 @@ func (h *LoungeBookingHandler) CancelLoungeBooking(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":    "Booking cancelled successfully",
-		"booking_id": bookingID,
+		"message":                       "Booking cancelled successfully",
+		"booking_id":                    bookingID,
+		"assistance_requests_cancelled": assistanceCancelled,
 	})
 }
 
@@ -1310,18 +1389,18 @@ func (h *LoungeBookingHandler) GetTodaysBookings(c *gin.Context) {
 	}
 
 	// Verify ownership/staff
-	owner, err := h.loungeOwnerRepo.GetLoungeOwnerByUserID(userCtx.UserID)
-	if err != nil || owner == nil {
-		// TODO: Check if user is lounge staff
-		c.JSON(http.StatusForbidden, ErrorResponse{
-			Error:   "forbidden",
-			Message: "Not authorized",
-		})
-		return
+	isAuthorized := false
+	if owner, err := h.loungeOwnerRepo.GetLoungeOwnerByUserID(userCtx.UserID); err == nil && owner != nil {
+		if lounge, err := h.loungeRepo.GetLoungeByID(loungeID); err == nil && lounge != nil && lounge.LoungeOwnerID == owner.ID {
+			isAuthorized = true
+		}
 	}
-
-	lounge, err := h.loungeRepo.GetLoungeByID(loungeID)
-	if err != nil || lounge == nil || lounge.LoungeOwnerID != owner.ID {
+	if !isAuthorized && h.staffRepo != nil {
+		if staff, err := h.staffRepo.GetStaffByUserID(userCtx.UserID); err == nil && staff != nil && staff.EmploymentStatus == models.LoungeStaffEmploymentActive && staff.LoungeID == loungeID {
+			isAuthorized = true
+		}
+	}
+	if !isAuthorized {
 		c.JSON(http.StatusForbidden, ErrorResponse{
 			Error:   "forbidden",
 			Message: "Not authorized",
@@ -1401,10 +1480,18 @@ func (h *LoungeBookingHandler) CheckInGuest(c *gin.Context) {
 	}
 
 	// Verify user is lounge owner/staff
-	owner, _ := h.loungeOwnerRepo.GetLoungeOwnerByUserID(userCtx.UserID)
-	lounge, _ := h.loungeRepo.GetLoungeByID(booking.LoungeID)
-	if owner == nil || lounge == nil || lounge.LoungeOwnerID != owner.ID {
-		// TODO: Check if user is lounge staff
+	isCheckInAuthorized := false
+	if owner, _ := h.loungeOwnerRepo.GetLoungeOwnerByUserID(userCtx.UserID); owner != nil {
+		if lounge, _ := h.loungeRepo.GetLoungeByID(booking.LoungeID); lounge != nil && lounge.LoungeOwnerID == owner.ID {
+			isCheckInAuthorized = true
+		}
+	}
+	if !isCheckInAuthorized && h.staffRepo != nil {
+		if staff, err := h.staffRepo.GetStaffByUserID(userCtx.UserID); err == nil && staff != nil && staff.EmploymentStatus == models.LoungeStaffEmploymentActive && staff.LoungeID == booking.LoungeID {
+			isCheckInAuthorized = true
+		}
+	}
+	if !isCheckInAuthorized {
 		c.JSON(http.StatusForbidden, ErrorResponse{
 			Error:   "forbidden",
 			Message: "Not authorized",
@@ -1552,19 +1639,29 @@ func (h *LoungeBookingHandler) CreateLoungeOrder(c *gin.Context) {
 		return
 	}
 
-	// Verify booking is checked in
-	if booking.Status != models.LoungeBookingStatusCheckedIn {
+	// Verify booking is in an orderable status (pending, confirmed, or checked_in)
+	if booking.Status != models.LoungeBookingStatusCheckedIn &&
+		booking.Status != models.LoungeBookingStatusConfirmed &&
+		booking.Status != models.LoungeBookingStatusPending {
 		c.JSON(http.StatusBadRequest, ErrorResponse{
 			Error:   "booking_not_active",
-			Message: "Orders can only be placed for checked-in bookings",
+			Message: "Orders can only be placed for pending, confirmed, or checked-in bookings",
 		})
 		return
+	}
+
+	var orderUserID *uuid.UUID
+	if userCtx.UserID != uuid.Nil {
+		orderUserID = &userCtx.UserID
+	} else if booking.UserID != uuid.Nil {
+		orderUserID = &booking.UserID
 	}
 
 	// Build order
 	order := &models.LoungeOrder{
 		LoungeBookingID: bookingID,
 		LoungeID:        booking.LoungeID,
+		UserID:          orderUserID,
 		DiscountAmount:  "0.00",
 	}
 
@@ -1611,6 +1708,7 @@ func (h *LoungeBookingHandler) CreateLoungeOrder(c *gin.Context) {
 		items = append(items, models.LoungeOrderItem{
 			ProductID:   productID,
 			ProductName: product.Name,
+			ProductType: string(product.ProductType),
 			Quantity:    item.Quantity,
 			UnitPrice:   product.Price,
 			TotalPrice:  strconv.FormatFloat(totalFloat, 'f', 2, 64),
@@ -1626,7 +1724,7 @@ func (h *LoungeBookingHandler) CreateLoungeOrder(c *gin.Context) {
 		log.Printf("ERROR: Failed to create lounge order: %v", err)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "creation_failed",
-			Message: "Failed to create order",
+			Message: "Failed to create order: " + err.Error(),
 		})
 		return
 	}
@@ -1767,5 +1865,199 @@ func (h *LoungeBookingHandler) UpdateOrderStatus(c *gin.Context) {
 		"message":  "Order status updated",
 		"order_id": orderID,
 		"status":   req.Status,
+	})
+}
+
+// PayLoungeOrderRequest represents the request to pay an order
+type PayLoungeOrderRequest struct {
+	PaymentGateway   string  `json:"payment_gateway" binding:"required"`
+	PaymentMethod    string  `json:"payment_method" binding:"required"`
+	PaymentReference *string `json:"payment_reference,omitempty"`
+}
+
+// PayLoungeOrder handles POST /api/v1/lounge-orders/:id/pay
+// @Summary Pay a lounge order
+// @Description Pay a lounge order using a specific payment method
+// @Tags Lounge Orders
+// @Accept json
+// @Produce json
+// @Param id path string true "Order ID"
+// @Param request body PayLoungeOrderRequest true "Payment Details"
+// @Success 200 {object} map[string]interface{} "Payment confirmed"
+// @Failure 400 {object} ErrorResponse "Invalid request"
+// @Failure 401 {object} ErrorResponse "Unauthorized"
+// @Failure 404 {object} ErrorResponse "Order not found"
+// @Security BearerAuth
+// @Router /api/v1/lounge-orders/{id}/pay [post]
+func (h *LoungeBookingHandler) PayLoungeOrder(c *gin.Context) {
+	userCtx, exists := middleware.GetUserContext(c)
+	if !exists {
+		c.JSON(http.StatusUnauthorized, ErrorResponse{
+			Error:   "unauthorized",
+			Message: "Authentication required",
+		})
+		return
+	}
+
+	orderIDStr := c.Param("id")
+	orderID, err := uuid.Parse(orderIDStr)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "invalid_id",
+			Message: "Invalid order ID format",
+		})
+		return
+	}
+
+	var req PayLoungeOrderRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "invalid_request",
+			Message: "Invalid request payload",
+		})
+		return
+	}
+
+	// 1. Get the order
+	order, err := h.bookingRepo.GetLoungeOrderByID(orderID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error:   "server_error",
+			Message: "Failed to fetch order",
+		})
+		return
+	}
+	if order == nil {
+		c.JSON(http.StatusNotFound, ErrorResponse{
+			Error:   "not_found",
+			Message: "Order not found",
+		})
+		return
+	}
+
+	if order.PaymentStatus == models.LoungeOrderPaymentStatusPaid {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "already_paid",
+			Message: "Order is already paid",
+		})
+		return
+	}
+
+	// Verify the passenger has ownership (the booking must belong to them)
+	booking, err := h.bookingRepo.GetLoungeBookingByID(order.LoungeBookingID)
+	if err != nil || booking == nil {
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error:   "server_error",
+			Message: "Failed to fetch associated booking to verify ownership",
+		})
+		return
+	}
+
+	if booking.UserID.String() != userCtx.UserID.String() {
+		// Staff might also be paying on behalf of user, but currently limiting this to passenger
+		c.JSON(http.StatusForbidden, ErrorResponse{
+			Error:   "forbidden",
+			Message: "Not authorized to pay for this order",
+		})
+		return
+	}
+
+	// 2. Process wallet deduction if applicable
+	if req.PaymentGateway == "internal_wallet" {
+		if h.walletService != nil {
+			wallet, err := h.walletService.GetWalletData(userCtx.UserID)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, ErrorResponse{
+					Error:   "wallet_error",
+					Message: "Failed to get wallet for deduction",
+				})
+				return
+			}
+
+			orderTotal, parseErr := strconv.ParseFloat(order.TotalAmount, 64)
+			if parseErr != nil {
+				c.JSON(http.StatusInternalServerError, ErrorResponse{
+					Error:   "server_error",
+					Message: "Failed to parse order amount",
+				})
+				return
+			}
+
+			var balance float64
+			var foundBalance bool
+			if wMap, ok := wallet["wallet"].(map[string]interface{}); ok {
+				if b, ok := wMap["balance"].(float64); ok {
+					balance = b
+					foundBalance = true
+				}
+			}
+			if !foundBalance {
+				if b, ok := wallet["balance"].(float64); ok {
+					balance = b
+					foundBalance = true
+				}
+			}
+
+			if foundBalance && balance < orderTotal {
+				c.JSON(http.StatusBadRequest, ErrorResponse{
+					Error:   "insufficient_balance",
+					Message: "Insufficient wallet balance",
+				})
+				return
+			}
+
+			// Deduct balance (nothing to deduct for a free order)
+			if orderTotal != 0 {
+				err = h.walletService.DeductBalance(userCtx.UserID, orderTotal, orderIDStr, "Lounge Order Payment: "+order.OrderNumber)
+			}
+			if err != nil {
+				if strings.Contains(err.Error(), "insufficient") {
+					c.JSON(http.StatusBadRequest, ErrorResponse{
+						Error:   "insufficient_balance",
+						Message: "Insufficient wallet balance",
+					})
+					return
+				}
+				c.JSON(http.StatusInternalServerError, ErrorResponse{
+					Error:   "deduction_failed",
+					Message: "Failed to deduct wallet balance: " + err.Error(),
+				})
+				return
+			}
+		} else {
+			c.JSON(http.StatusInternalServerError, ErrorResponse{
+				Error:   "server_error",
+				Message: "Wallet service not configured",
+			})
+			return
+		}
+	}
+
+	// 3. Update payment status in database
+	err = h.bookingRepo.UpdateOrderPaymentStatus(
+		orderID,
+		models.LoungeOrderPaymentStatusPaid,
+		&req.PaymentMethod,
+		req.PaymentReference,
+	)
+
+	if err != nil {
+		log.Printf("ERROR: Failed to update order payment status: %v", err)
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error:   "update_failed",
+			Message: "Failed to update order payment status",
+		})
+		return
+	}
+
+	// Also automatically update order status to preparing if it was pending
+	if order.Status == models.LoungeOrderStatusPending {
+		h.bookingRepo.UpdateOrderStatus(orderID, models.LoungeOrderStatusPreparing)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":  "Order payment successful",
+		"order_id": orderID,
+		"status":   "paid",
 	})
 }

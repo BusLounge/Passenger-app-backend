@@ -27,6 +27,11 @@ func AuthMiddleware(jwtService *jwt.Service) gin.HandlerFunc {
 		// Get Authorization header
 		authHeader := c.GetHeader("Authorization")
 		if authHeader == "" {
+			// Fallback for Choreo/WSO2 API Gateway stripping standard Authorization headers
+			authHeader = c.GetHeader("X-App-Authorization")
+		}
+
+		if authHeader == "" {
 			log.Printf("AUTH FAILED: Missing authorization header - Path: %s, IP: %s", c.Request.URL.Path, c.ClientIP())
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"error":   "unauthorized",
@@ -40,7 +45,9 @@ func AuthMiddleware(jwtService *jwt.Service) gin.HandlerFunc {
 		// Check Bearer token format
 		parts := strings.SplitN(authHeader, " ", 2)
 		if len(parts) != 2 || parts[0] != "Bearer" {
-			log.Printf("AUTH FAILED: Invalid auth format - Header: %s, Path: %s, IP: %s", authHeader[:20], c.Request.URL.Path, c.ClientIP())
+			// Log only the length: slicing the header panicked on short values, and its
+			// contents may be a credential.
+			log.Printf("AUTH FAILED: Invalid auth format - Header length: %d, Path: %s, IP: %s", len(authHeader), c.Request.URL.Path, c.ClientIP())
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"error":   "unauthorized",
 				"message": "Invalid authorization header format. Expected: Bearer <token>",

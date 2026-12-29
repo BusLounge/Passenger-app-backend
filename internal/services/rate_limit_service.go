@@ -145,6 +145,32 @@ func (s *RateLimitService) recordRequest(identifier, identifierType string) erro
 	return err
 }
 
+// UndoPhoneOTPRequest removes the most recent phone-based rate limit record,
+// giving the phone its slot back when an OTP could not be delivered.
+// The IP-based record is intentionally kept, so a failing SMS gateway cannot
+// be hammered without limit from one client.
+func (s *RateLimitService) UndoPhoneOTPRequest(phone string) error {
+	if phone == "" {
+		return nil
+	}
+
+	query := `
+		DELETE FROM otp_rate_limits
+		WHERE id = (
+			SELECT id FROM otp_rate_limits
+			WHERE identifier = $1 AND identifier_type = 'phone'
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1
+		)
+	`
+
+	if _, err := s.db.Exec(query, phone); err != nil {
+		return fmt.Errorf("failed to undo phone rate limit record: %w", err)
+	}
+
+	return nil
+}
+
 // CleanupExpiredRateLimits removes old rate limit records
 func (s *RateLimitService) CleanupExpiredRateLimits() (int64, error) {
 	config := DefaultRateLimitConfig()

@@ -31,13 +31,13 @@ func NewIntentExpirationService(
 
 // Start begins the background expiration job
 func (s *IntentExpirationService) Start() {
-	s.logger.Info("🕐 Starting Intent Expiration Service (checking every minute)")
+	s.logger.Info("Starting Intent Expiration Service (checking every minute)")
 	go s.run()
 }
 
 // Stop stops the background expiration job
 func (s *IntentExpirationService) Stop() {
-	s.logger.Info("🛑 Stopping Intent Expiration Service")
+	s.logger.Info("Stopping Intent Expiration Service")
 	close(s.stopCh)
 }
 
@@ -97,6 +97,16 @@ func (s *IntentExpirationService) processExpiredIntents() {
 		s.logger.WithError(err).Error("Failed to release expired seat holds")
 	} else if expiredSeats > 0 {
 		s.logger.WithField("count", expiredSeats).Info("Released expired seat holds")
+	}
+
+	// 4. Expire Special Assistance drafts of intents past their expiry time and
+	// never confirmed, such as those left in payment_pending, which step 1
+	// doesn't pick up. Only drafts change (SCRUM-14).
+	staleDrafts, err := s.intentRepo.ExpireStaleAssistanceDrafts(database.StaleDraftGrace)
+	if err != nil {
+		s.logger.WithError(err).Error("Failed to expire stale assistance drafts")
+	} else if staleDrafts > 0 {
+		s.logger.WithField("count", staleDrafts).Info("Expired assistance drafts of unpaid intents")
 	}
 }
 

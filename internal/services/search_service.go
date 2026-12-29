@@ -12,16 +12,21 @@ import (
 
 // SearchService handles business logic for trip search
 type SearchService struct {
-	repo   *database.SearchRepository
-	logger *logrus.Logger
+	repo            *database.SearchRepository
+	assistanceTiers tripAssistanceTierStore // Special Assistance per trip (SCRUM-13)
+	logger          *logrus.Logger
 }
 
 // NewSearchService creates a new search service
-func NewSearchService(repo *database.SearchRepository, logger *logrus.Logger) *SearchService {
-	return &SearchService{
+func NewSearchService(repo *database.SearchRepository, assistanceRepo *database.AssistanceRepository, logger *logrus.Logger) *SearchService {
+	s := &SearchService{
 		repo:   repo,
 		logger: logger,
 	}
+	if assistanceRepo != nil { // a nil pointer in the interface would not compare as nil
+		s.assistanceTiers = assistanceRepo
+	}
+	return s
 }
 
 // radiusSteps defines the incremental search radius expansion in meters.
@@ -119,7 +124,7 @@ func (s *SearchService) SearchTrips(
 				for _, r := range results {
 					fromMatch := (bestFrom == nil && r.FromLounge == nil) || (bestFrom != nil && r.FromLounge != nil && *bestFrom == *r.FromLounge)
 					toMatch := (bestTo == nil && r.ToLounge == nil) || (bestTo != nil && r.ToLounge != nil && *bestTo == *r.ToLounge)
-					
+
 					if fromMatch && toMatch {
 						filtered = append(filtered, r)
 					}
@@ -189,7 +194,7 @@ func (s *SearchService) SearchTrips(
 				routeExists = exists
 			}
 		}
-		
+
 		if !routeExists {
 			// Fallback Step 1: Check by exact stop name match
 			pair, err := s.repo.FindStopPairOnSameRoute(req.From, req.To)
@@ -198,6 +203,9 @@ func (s *SearchService) SearchTrips(
 			}
 		}
 	}
+
+	// Special Assistance per trip, for every search path at once (SCRUM-13)
+	s.addAssistanceAvailability(results)
 
 	// Build the response
 	response := &models.SearchResponse{

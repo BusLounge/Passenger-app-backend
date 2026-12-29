@@ -180,7 +180,8 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 	if h.config.SMS.Mode == "production" {
 		// Validate SMS configuration
 		if h.config.SMS.Method == "url" && h.config.SMS.ESMSQK == "" {
-			log.Printf("❌ ERROR: SMS API key (DIALOG_SMS_ESMSQK) is not configured")
+			log.Printf("ERROR: ERROR: SMS API key (DIALOG_SMS_ESMSQK) is not configured")
+			h.rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, "sms_not_configured")
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error":   "sms_not_configured",
 				"message": "SMS gateway is not properly configured. Please contact support.",
@@ -190,7 +191,8 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 		}
 
 		if h.config.SMS.Mask == "" {
-			log.Printf("❌ ERROR: SMS Mask (DIALOG_SMS_MASK) is not configured")
+			log.Printf("ERROR: ERROR: SMS Mask (DIALOG_SMS_MASK) is not configured")
+			h.rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, "sms_not_configured")
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error":   "sms_not_configured",
 				"message": "SMS gateway is not properly configured. Please contact support.",
@@ -203,18 +205,19 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 	// Send SMS based on mode
 	if h.config.SMS.Mode == "production" {
 		// Production mode: Send actual SMS via Dialog gateway
-		log.Printf("🔵 Attempting to send SMS to %s via Dialog gateway (App: %s)...", phone, req.AppType)
-		log.Printf("📝 SMS Method: %s", h.config.SMS.Method)
+		log.Printf(" Attempting to send SMS to %s via Dialog gateway (App: %s)...", phone, req.AppType)
+		log.Printf(" SMS Method: %s", h.config.SMS.Method)
 		if h.config.SMS.Method == "url" {
-			log.Printf("📝 Using API Key: %s****", h.config.SMS.ESMSQK[:3])
+			log.Printf(" Using API Key: %s****", h.config.SMS.ESMSQK[:3])
 		}
-		log.Printf("📝 SMS Mask: %s", h.config.SMS.Mask)
+		log.Printf(" SMS Mask: %s", h.config.SMS.Mask)
 
 		transactionID, err := h.smsGateway.SendOTP(phone, otp, req.AppType)
 		if err != nil {
-			log.Printf("❌ ERROR: Failed to send SMS to %s: %v", phone, err)
-			log.Printf("❌ Error type: %T", err)
-			log.Printf("❌ Full error details: %+v", err)
+			log.Printf("ERROR: ERROR: Failed to send SMS to %s: %v", phone, err)
+			log.Printf("ERROR: Error type: %T", err)
+			log.Printf("ERROR: Full error details: %+v", err)
+			h.rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, "sms_send_failed")
 			errorMsg := fmt.Sprintf("Failed to send OTP: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"error":   "sms_send_failed",
@@ -224,7 +227,7 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 			return
 		}
 
-		log.Printf("✅ SMS sent successfully to %s, transaction_id: %d", phone, transactionID)
+		log.Printf("SMS sent successfully to %s, transaction_id: %d", phone, transactionID)
 
 		// Production response (without OTP)
 		c.JSON(http.StatusOK, gin.H{
@@ -246,6 +249,21 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 		"otp":        otp, // Only in development mode
 		"mode":       "development",
 	})
+}
+
+// rollbackUndeliveredOTP cleans up after an OTP that was generated but never
+// reached the user: it deletes the OTP and gives back the phone's rate-limit
+// slot, so SMS gateway failures don't lock users out. The IP-based rate limit
+// record is kept on purpose to protect the gateway from abuse. Cleanup errors
+// are logged and never change the response sent to the client.
+func (h *AuthHandler) rollbackUndeliveredOTP(phone, otp, clientIP, userAgent, reason string) {
+	if err := h.otpService.DiscardOTP(phone, otp); err != nil {
+		log.Printf("WARN: could not discard undelivered OTP for %s: %v", phone, err)
+	}
+	if err := h.rateLimitService.UndoPhoneOTPRequest(phone); err != nil {
+		log.Printf("WARN: could not undo phone rate limit for %s: %v", phone, err)
+	}
+	h.auditService.LogOTPRequest(phone, clientIP, userAgent, false, reason)
 }
 
 // VerifyOTP handles POST /api/v1/auth/verify-otp
@@ -923,11 +941,7 @@ func (h *AuthHandler) VerifyOTPLoungeOwner(c *gin.Context, loungeOwnerRepo *data
 		Message:          "OTP verified successfully",
 		AccessToken:      accessToken,
 		RefreshToken:     refreshToken,
-<<<<<<< HEAD
-		ExpiresIn:        int(h.config.JWT.AccessTokenExpiry.Seconds()),
-=======
 		ExpiresIn:        int(h.config.JWT.AccessTokenExpiry.Seconds()), // Dynamic expiry from config
->>>>>>> Nuwantha_working_Branch
 		IsNewUser:        isNew,
 		ProfileComplete:  user.ProfileCompleted,
 		Roles:            user.Roles,       // Include user roles including 'lounge_owner'
@@ -1445,7 +1459,7 @@ type RefreshTokenResponse struct {
 func (h *AuthHandler) RefreshToken(c *gin.Context) {
 	var req RefreshTokenRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		log.Printf("❌ REFRESH TOKEN ERROR: Invalid request body - %v", err)
+		log.Printf("ERROR: REFRESH TOKEN ERROR: Invalid request body - %v", err)
 		c.JSON(http.StatusBadRequest, ErrorResponse{
 			Error:   "invalid_request",
 			Message: "Invalid request body",
@@ -1453,13 +1467,14 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	log.Printf("🔄 REFRESH TOKEN REQUEST: Token length: %d, DeviceID: %s, DeviceType: %s",
-		len(req.RefreshToken), req.DeviceID, req.DeviceType)
+	deviceID, deviceType := refreshDevice(c, req)
+	log.Printf(" REFRESH TOKEN REQUEST: Token length: %d, DeviceID: %s, DeviceType: %s",
+		len(req.RefreshToken), deviceID, deviceType)
 
 	// Validate refresh token
 	claims, err := h.jwtService.ValidateRefreshToken(req.RefreshToken)
 	if err != nil {
-		log.Printf("❌ REFRESH TOKEN ERROR: Token validation failed - %v", err)
+		log.Printf("ERROR: REFRESH TOKEN ERROR: Token validation failed - %v", err)
 		c.JSON(http.StatusUnauthorized, ErrorResponse{
 			Error:   "invalid_token",
 			Message: "Invalid or expired refresh token",
@@ -1467,16 +1482,16 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	log.Printf("✅ REFRESH TOKEN: Token validated successfully for user: %s, phone: %s",
+	log.Printf("REFRESH TOKEN: Token validated successfully for user: %s, phone: %s",
 		claims.UserID, claims.Phone)
 
-	log.Printf("✅ REFRESH TOKEN: Token validated successfully for user: %s, phone: %s",
+	log.Printf("REFRESH TOKEN: Token validated successfully for user: %s, phone: %s",
 		claims.UserID, claims.Phone)
 
-	// Fetch token data from database to check revocation and device binding
-	tokenData, err := h.refreshTokenRepository.GetRefreshToken(req.RefreshToken)
+	// Check if token is revoked in database
+	storedToken, err := h.refreshTokenRepository.GetRefreshToken(req.RefreshToken)
 	if err != nil {
-		log.Printf("❌ REFRESH TOKEN ERROR: Failed to get refresh token data - %v", err)
+		log.Printf("ERROR: REFRESH TOKEN ERROR: Failed to check if token is revoked - %v", err)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "token_check_failed",
 			Message: "Failed to verify token status",
@@ -1484,46 +1499,40 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	if tokenData == nil {
-		log.Printf("❌ REFRESH TOKEN ERROR: Token not found in database for user: %s", claims.UserID)
-		c.JSON(http.StatusUnauthorized, ErrorResponse{
-			Error:   "invalid_token",
-			Message: "Invalid or expired refresh token",
-		})
+	if storedToken != nil && isRefreshTokenReuse(storedToken, time.Now()) {
+		h.endAllSessions(c, storedToken, "token_reused")
 		return
 	}
 
-	if tokenData.Revoked {
-		log.Printf("❌ REFRESH TOKEN ERROR: Token has been revoked for user: %s", claims.UserID)
-		// SECURITY BREACH DETECTED: Immediately invalidate ALL active refresh tokens for that user_id
-		h.refreshTokenRepository.RevokeAllUserTokens(claims.UserID)
-		
+	// A token that isn't in the database counts as revoked
+	if storedToken == nil || storedToken.Revoked {
+		log.Printf("ERROR: REFRESH TOKEN ERROR: Token has been revoked for user: %s", claims.UserID)
 		c.JSON(http.StatusUnauthorized, ErrorResponse{
 			Error:   "token_revoked",
-			Message: "Security breach detected. All sessions invalidated. Please login again.",
+			Message: "Refresh token has been revoked",
 		})
 		return
 	}
 
-	// Bind tokens to device_id sent in request headers to prevent cross-device session hijacking
-	if tokenData.DeviceID.Valid && tokenData.DeviceID.String != "" && req.DeviceID != "" && tokenData.DeviceID.String != req.DeviceID {
-		log.Printf("❌ REFRESH TOKEN ERROR: Device ID mismatch. Stored: %s, Request: %s", tokenData.DeviceID.String, req.DeviceID)
-		// Potential theft or cross-device attack
-		h.refreshTokenRepository.RevokeAllUserTokens(claims.UserID)
-		
-		c.JSON(http.StatusUnauthorized, ErrorResponse{
-			Error:   "device_mismatch",
-			Message: "Device mismatch detected. All sessions invalidated. Please login again.",
-		})
+	if isOtherDevice(storedToken, deviceID) {
+		h.endAllSessions(c, storedToken, "device_mismatch")
 		return
 	}
 
-	log.Printf("✅ REFRESH TOKEN: Token is not revoked, fetching user: %s", claims.UserID)
+	// The new token stays tied to the same device when the app doesn't send one
+	if deviceID == "" {
+		deviceID = storedToken.DeviceID.String
+	}
+	if deviceType == "" {
+		deviceType = storedToken.DeviceType.String
+	}
+
+	log.Printf("REFRESH TOKEN: Token is not revoked, fetching user: %s", claims.UserID)
 
 	// Get user from database to ensure they still exist and get current profile status
 	user, err := h.userRepository.GetUserByID(claims.UserID)
 	if err != nil {
-		log.Printf("❌ REFRESH TOKEN ERROR: Failed to fetch user %s - %v", claims.UserID, err)
+		log.Printf("ERROR: REFRESH TOKEN ERROR: Failed to fetch user %s - %v", claims.UserID, err)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
 			Error:   "user_fetch_failed",
 			Message: "Failed to fetch user information",
@@ -1532,7 +1541,7 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 	}
 
 	if user == nil {
-		log.Printf("❌ REFRESH TOKEN ERROR: User %s no longer exists", claims.UserID)
+		log.Printf("ERROR: REFRESH TOKEN ERROR: User %s no longer exists", claims.UserID)
 		c.JSON(http.StatusUnauthorized, ErrorResponse{
 			Error:   "user_not_found",
 			Message: "User no longer exists",
@@ -1540,11 +1549,11 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	log.Printf("✅ REFRESH TOKEN: User found - ID: %s, Status: %s", user.ID, user.Status)
+	log.Printf("REFRESH TOKEN: User found - ID: %s, Status: %s", user.ID, user.Status)
 
 	// Check if user is active
 	if user.Status != "active" {
-		log.Printf("❌ REFRESH TOKEN ERROR: User %s is not active, status: %s", user.ID, user.Status)
+		log.Printf("ERROR: REFRESH TOKEN ERROR: User %s is not active, status: %s", user.ID, user.Status)
 		c.JSON(http.StatusForbidden, ErrorResponse{
 			Error:   "user_inactive",
 			Message: "User account is not active",
@@ -1591,8 +1600,8 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 	err = h.refreshTokenRepository.StoreRefreshToken(
 		user.ID,
 		newRefreshToken,
-		req.DeviceID,
-		req.DeviceType,
+		deviceID,
+		deviceType,
 		clientIP,
 		userAgent,
 		expiresAt,
@@ -1608,26 +1617,22 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	// ✅ IMPORTANT: Revoke old token AFTER successfully storing new one (token rotation)
+	// IMPORTANT: Revoke old token AFTER successfully storing new one (token rotation)
 	// This prevents race conditions where concurrent requests might fail
 	if err := h.refreshTokenRepository.RevokeToken(req.RefreshToken); err != nil {
 		// Log error but don't fail the request - new tokens are already issued
-		log.Printf("⚠️ REFRESH TOKEN WARNING: Failed to revoke old token (non-critical): %v", err)
+		log.Printf("WARNING: REFRESH TOKEN WARNING: Failed to revoke old token (non-critical): %v", err)
 	}
 
 	// Log successful token refresh
 	h.auditService.LogTokenRefresh(user.ID, clientIP, userAgent, true)
 
-	log.Printf("✅ REFRESH TOKEN SUCCESS: New tokens generated for user: %s", user.ID)
+	log.Printf("REFRESH TOKEN SUCCESS: New tokens generated for user: %s", user.ID)
 
 	c.JSON(http.StatusOK, RefreshTokenResponse{
 		AccessToken:  accessToken,
 		RefreshToken: newRefreshToken,
-<<<<<<< HEAD
-		ExpiresIn:    int(h.config.JWT.AccessTokenExpiry.Seconds()),
-=======
 		ExpiresIn:    int(h.config.JWT.AccessTokenExpiry.Seconds()), // Dynamic expiry from config
->>>>>>> Nuwantha_working_Branch
 		TokenType:    "Bearer",
 	})
 }

@@ -151,6 +151,7 @@ const (
 	LoungeProductTypeProduct LoungeProductType = "product" // Food, beverages, snacks, etc.
 	LoungeProductTypeService LoungeProductType = "service" // Storage, WiFi, shower, etc.
 	LoungeProductTypeCombo   LoungeProductType = "combo"   // Bundled offerings (matches DB ENUM)
+	LoungeProductTypePackage LoungeProductType = "package" // Special packages (lounge_special_packages table)
 )
 
 // LoungeProduct represents a product/service offered by a lounge
@@ -189,6 +190,12 @@ type LoungeProduct struct {
 
 	// Populated via JOINs
 	CategoryName string `db:"-" json:"category_name,omitempty"`
+
+	// Special Package fields (from lounge_special_packages table)
+	PaxCount        *int            `db:"-" json:"pax_count,omitempty"`
+	MealInclusions  map[string]bool `db:"-" json:"meal_inclusions,omitempty"`
+	TransportMode   *string         `db:"-" json:"transport_mode,omitempty"`
+	TransportStatus *string         `db:"-" json:"transport_status,omitempty"`
 }
 
 // ============================================================================
@@ -269,7 +276,6 @@ type LoungeBooking struct {
 	LoungePhone   sql.NullString `db:"lounge_phone" json:"lounge_phone,omitempty"`
 	PricePerGuest string         `db:"price_per_guest" json:"price_per_guest"`
 
-
 	// Timestamps
 	CancelledAt        sql.NullTime   `db:"cancelled_at" json:"cancelled_at,omitempty"`
 	CancellationReason sql.NullString `db:"cancellation_reason" json:"cancellation_reason,omitempty"`
@@ -277,8 +283,14 @@ type LoungeBooking struct {
 	UpdatedAt          time.Time      `db:"updated_at" json:"updated_at"`
 
 	// Populated via JOINs (not in DB table itself)
-	Guests    []LoungeBookingGuest    `db:"-" json:"guests,omitempty"`
-	PreOrders []LoungeBookingPreOrder `db:"-" json:"pre_orders,omitempty"`
+	Guests          []LoungeBookingGuest    `db:"-" json:"guests,omitempty"`
+	PreOrders       []LoungeBookingPreOrder `db:"-" json:"pre_orders,omitempty"`
+	RelatedBookings []LoungeBooking         `db:"-" json:"related_bookings,omitempty"`
+	LoungeBookings  []LoungeBooking         `db:"-" json:"lounge_bookings,omitempty"`
+	AllLounges      []LoungeBooking         `db:"-" json:"all_lounges,omitempty"`
+	MasterReference string                  `db:"-" json:"master_reference,omitempty"`
+	Orders          []LoungeOrder           `db:"-" json:"orders,omitempty"`
+	Transport       []TransportBooking      `db:"-" json:"transport,omitempty"`
 }
 
 // MarshalJSON customizes JSON encoding for LoungeBooking
@@ -383,7 +395,9 @@ type LoungeOrder struct {
 	ID              uuid.UUID                `db:"id" json:"id"`
 	LoungeBookingID uuid.UUID                `db:"lounge_booking_id" json:"lounge_booking_id"`
 	LoungeID        uuid.UUID                `db:"lounge_id" json:"lounge_id"`
+	UserID          *uuid.UUID               `db:"user_id" json:"user_id,omitempty"`
 	OrderNumber     string                   `db:"order_number" json:"order_number"`
+	OrderReference  string                   `db:"order_reference" json:"order_reference,omitempty"`
 	Subtotal        string                   `db:"subtotal" json:"subtotal"` // DECIMAL
 	DiscountAmount  string                   `db:"discount_amount" json:"discount_amount"`
 	TotalAmount     string                   `db:"total_amount" json:"total_amount"`
@@ -424,6 +438,7 @@ type LoungeOrderItem struct {
 	OrderID     uuid.UUID `db:"order_id" json:"order_id"`
 	ProductID   uuid.UUID `db:"product_id" json:"product_id"`
 	ProductName string    `db:"product_name" json:"product_name"` // Snapshot
+	ProductType string    `db:"product_type" json:"product_type"`
 	Quantity    int       `db:"quantity" json:"quantity"`
 	UnitPrice   string    `db:"unit_price" json:"unit_price"`   // DECIMAL - snapshot
 	TotalPrice  string    `db:"total_price" json:"total_price"` // DECIMAL
@@ -469,9 +484,10 @@ func (r *LoungeProductReview) MarshalJSON() ([]byte, error) {
 
 // CreateLoungeBookingRequest is the request to create a lounge booking
 type CreateLoungeBookingRequest struct {
-	LoungeID     string  `json:"lounge_id" binding:"required"`
-	BusBookingID *string `json:"bus_booking_id,omitempty"`        // For pre_trip/post_trip
-	BookingType  string  `json:"booking_type" binding:"required"` // pre_trip, post_trip, standalone
+	LoungeID        string  `json:"lounge_id" binding:"required"`
+	BusBookingID    *string `json:"bus_booking_id,omitempty"`        // For pre_trip/post_trip
+	MasterBookingID *string `json:"master_booking_id,omitempty"`     // Parent master booking ID
+	BookingType     string  `json:"booking_type" binding:"required"` // pre_trip, post_trip, standalone
 
 	// Timing
 	ScheduledArrival   string  `json:"scheduled_arrival" binding:"required"` // ISO 8601
@@ -496,8 +512,6 @@ type CreateLoungeBookingRequest struct {
 
 	// Special Requests
 	SpecialRequests *string `json:"special_requests,omitempty"`
-
-
 }
 
 // GuestRequest represents a guest to add to a booking
@@ -569,9 +583,15 @@ type OrderItemRequest struct {
 
 // LoungeBookingResponse is the response after creating a booking
 type LoungeBookingResponse struct {
-	Booking   *LoungeBooking          `json:"booking"`
-	Guests    []LoungeBookingGuest    `json:"guests,omitempty"`
-	PreOrders []LoungeBookingPreOrder `json:"pre_orders,omitempty"`
+	Booking         *LoungeBooking          `json:"booking"`
+	Guests          []LoungeBookingGuest    `json:"guests,omitempty"`
+	PreOrders       []LoungeBookingPreOrder `json:"pre_orders,omitempty"`
+	RelatedBookings []LoungeBooking         `db:"-" json:"related_bookings,omitempty"`
+	LoungeBookings  []LoungeBooking         `db:"-" json:"lounge_bookings,omitempty"`
+	AllLounges      []LoungeBooking         `db:"-" json:"all_lounges,omitempty"`
+	MasterReference string                  `db:"-" json:"master_reference,omitempty"`
+	Orders          []LoungeOrder           `db:"-" json:"orders,omitempty"`
+	Transport       []TransportBooking      `db:"-" json:"transport,omitempty"`
 }
 
 // LoungeBookingListItem is a summary for listing bookings

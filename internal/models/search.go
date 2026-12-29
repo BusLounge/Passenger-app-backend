@@ -9,15 +9,15 @@ import (
 
 // SearchRequest represents a passenger's search query
 type SearchRequest struct {
-	From        string     `json:"from" binding:"required"`  // Origin stop name (e.g., "Colombo Fort")
-	To          string     `json:"to" binding:"required"`    // Destination stop name (e.g., "Kandy")
-	DateTime    *time.Time `json:"datetime,omitempty"`       // Optional: Departure date/time filter
-	Limit       int        `json:"limit,omitempty"`          // Optional: Max results (default: 20)
-	FromLat     *float64   `json:"from_lat,omitempty"`       // Optional: Precise origin latitude
-	FromLng     *float64   `json:"from_lng,omitempty"`       // Optional: Precise origin longitude
-	ToLat       *float64   `json:"to_lat,omitempty"`         // Optional: Precise destination latitude
-	ToLng       *float64   `json:"to_lng,omitempty"`         // Optional: Precise destination longitude
-	RadiusLimit *float64   `json:"radius_limit,omitempty"`   // Optional: Limit the search radius in meters
+	From        string     `json:"from" binding:"required"` // Origin stop name (e.g., "Colombo Fort")
+	To          string     `json:"to" binding:"required"`   // Destination stop name (e.g., "Kandy")
+	DateTime    *time.Time `json:"datetime,omitempty"`      // Optional: Departure date/time filter
+	Limit       int        `json:"limit,omitempty"`         // Optional: Max results (default: 20)
+	FromLat     *float64   `json:"from_lat,omitempty"`      // Optional: Precise origin latitude
+	FromLng     *float64   `json:"from_lng,omitempty"`      // Optional: Precise origin longitude
+	ToLat       *float64   `json:"to_lat,omitempty"`        // Optional: Precise destination latitude
+	ToLng       *float64   `json:"to_lng,omitempty"`        // Optional: Precise destination longitude
+	RadiusLimit *float64   `json:"radius_limit,omitempty"`  // Optional: Limit the search radius in meters
 }
 
 // SearchResponse represents the search results returned to passenger
@@ -111,6 +111,12 @@ type TripResult struct {
 	RemainingGapKm     float64 `json:"remaining_gap_km"`     // Distance remaining if partial coverage
 	RouteExists        bool    `json:"route_exists"`         // Whether any route exists between locations
 	HasActiveSchedules bool    `json:"has_active_schedules"` // Whether this trip has actual bus schedules
+	// Special Assistance on this bus (SCRUM-13): available when the bus owner has
+	// an active tier; the price is per traveler (0 on the Free tier) and null when
+	// not available. On a transit result: available only when every leg is, and
+	// the price is the legs' prices added up, since each bus is charged.
+	AssistanceAvailable bool     `json:"assistance_available" db:"-"`
+	AssistancePrice     *float64 `json:"assistance_price" db:"-"`
 	// Internal field for building route stops (not in JSON)
 	BusOwnerRouteID *string `json:"-" db:"bus_owner_route_id"`
 }

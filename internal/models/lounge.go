@@ -65,8 +65,8 @@ const (
 
 // LoungeRecommendationStats represents the monthly statistics for a lounge
 type LoungeRecommendationStats struct {
-	MonthlyBookings      int `json:"monthly_bookings"`
-	CurrentActiveGuests  int `json:"current_active_guests"`
+	MonthlyBookings     int `json:"monthly_bookings"`
+	CurrentActiveGuests int `json:"current_active_guests"`
 }
 
 // LoungeRecommendationStatsRequest is the request payload to get stats for multiple lounges

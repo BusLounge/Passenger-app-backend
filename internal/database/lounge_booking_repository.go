@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -126,9 +128,9 @@ func (r *LoungeBookingRepository) GetProductsByLoungeID(loungeID uuid.UUID) ([]m
 			p.created_at, p.updated_at,
 			c.name as category_name
 		FROM lounge_products p
-		JOIN lounge_marketplace_categories c ON p.category_id = c.id
-		WHERE p.lounge_id = $1 AND p.is_active = TRUE AND p.is_available = TRUE
-		ORDER BY c.display_order, p.display_order ASC
+		LEFT JOIN lounge_marketplace_categories c ON p.category_id = c.id
+		WHERE p.lounge_id = $1 AND COALESCE(p.is_active, TRUE) = TRUE AND (COALESCE(p.is_available, TRUE) = TRUE OR COALESCE(p.is_pre_orderable, FALSE) = TRUE)
+		ORDER BY COALESCE(c.display_order, 999), p.display_order ASC
 	`
 
 	rows, err := r.db.Queryx(query, loungeID)
@@ -139,7 +141,7 @@ func (r *LoungeBookingRepository) GetProductsByLoungeID(loungeID uuid.UUID) ([]m
 
 	for rows.Next() {
 		var p models.LoungeProduct
-		var categoryName string
+		var categoryName sql.NullString
 		var stockStatus, productType string
 		var tags, availableDays, allergens []string
 
@@ -202,8 +204,107 @@ func (r *LoungeBookingRepository) GetProductsByLoungeID(loungeID uuid.UUID) ([]m
 		p.Tags = tags
 		p.AvailableDays = availableDays
 		p.Allergens = allergens
-		p.CategoryName = categoryName
+		if categoryName.Valid {
+			p.CategoryName = categoryName.String
+		}
 		products = append(products, p)
+	}
+
+	// Fetch special packages for this lounge from lounge_special_packages
+	pkgQuery := `
+		SELECT 
+			id, lounge_id, package_name, description, price::text, image_url,
+			is_active, pax, transport_status, transport_mode::text,
+			"meal-status", "breakfast-status", "lunch-status", "evening-snack-status", "dinner-status",
+			created_at, updated_at
+		FROM lounge_special_packages
+		WHERE lounge_id = $1 AND COALESCE(is_active, TRUE) = TRUE
+		ORDER BY created_at DESC
+	`
+
+	pkgRows, err := r.db.Queryx(pkgQuery, loungeID)
+	if err == nil {
+		defer pkgRows.Close()
+		for pkgRows.Next() {
+			var (
+				pkgID, pkgLoungeID                                             uuid.UUID
+				pkgName, priceStr                                              string
+				desc, imgURL                                                   sql.NullString
+				isActive                                                       bool
+				pax                                                            sql.NullInt64
+				transportStatus                                                sql.NullBool
+				transportMode                                                  sql.NullString
+				mealStatus, bfStatus, lunchStatus, evSnackStatus, dinnerStatus sql.NullBool
+				createdAt, updatedAt                                           time.Time
+			)
+
+			scanErr := pkgRows.Scan(
+				&pkgID, &pkgLoungeID, &pkgName, &desc, &priceStr, &imgURL,
+				&isActive, &pax, &transportStatus, &transportMode,
+				&mealStatus, &bfStatus, &lunchStatus, &evSnackStatus, &dinnerStatus,
+				&createdAt, &updatedAt,
+			)
+			if scanErr != nil {
+				log.Printf("WARN: Failed to scan special package row: %v", scanErr)
+				continue
+			}
+
+			pkgProduct := models.LoungeProduct{
+				ID:             pkgID,
+				LoungeID:       pkgLoungeID,
+				Name:           pkgName,
+				ProductType:    models.LoungeProductTypePackage,
+				Price:          priceStr,
+				StockStatus:    models.LoungeProductStockStatusInStock,
+				IsAvailable:    isActive,
+				IsPreOrderable: true,
+				IsActive:       isActive,
+				CategoryName:   "Special Packages",
+				CreatedAt:      createdAt,
+				UpdatedAt:      updatedAt,
+			}
+			if desc.Valid {
+				pkgProduct.Description = &desc.String
+			}
+			if imgURL.Valid {
+				pkgProduct.ImageURL = &imgURL.String
+			}
+			if pax.Valid {
+				paxVal := int(pax.Int64)
+				pkgProduct.PaxCount = &paxVal
+			}
+			if transportMode.Valid && transportMode.String != "" {
+				pkgProduct.TransportMode = &transportMode.String
+			}
+			if transportStatus.Valid {
+				statusStr := "unavailable"
+				if transportStatus.Bool {
+					statusStr = "available"
+				}
+				pkgProduct.TransportStatus = &statusStr
+			}
+
+			meals := make(map[string]bool)
+			if bfStatus.Valid && bfStatus.Bool {
+				meals["breakfast"] = true
+			}
+			if lunchStatus.Valid && lunchStatus.Bool {
+				meals["lunch"] = true
+			}
+			if evSnackStatus.Valid && evSnackStatus.Bool {
+				meals["evening_snack"] = true
+			}
+			if dinnerStatus.Valid && dinnerStatus.Bool {
+				meals["dinner"] = true
+			}
+			if len(meals) > 0 {
+				pkgProduct.MealInclusions = meals
+			}
+
+			products = append(products, pkgProduct)
+		}
+	} else {
+		log.Printf("WARN: Failed to query special packages for lounge %s: %v", loungeID, err)
 	}
 
 	return products, nil
@@ -216,11 +317,12 @@ func (r *LoungeBookingRepository) GetProductByID(productID uuid.UUID) (*models.L
 		SELECT 
 			p.id, p.lounge_id, p.category_id, p.name, p.description, 
 			p.product_type, p.price, p.discounted_price, p.image_url, p.thumbnail_url,
-			p.stock_status, p.stock_quantity, p.is_available, p.is_pre_orderable,
+			-- The three flags are nullable; default them as GetProductsByLoungeID does
+			p.stock_status, p.stock_quantity, COALESCE(p.is_available, TRUE), COALESCE(p.is_pre_orderable, FALSE),
 			p.available_from, p.available_until, p.available_days,
 			p.service_duration_minutes, p.is_vegetarian, p.is_vegan, p.is_halal,
 			p.allergens, p.calories, p.display_order, p.is_featured, p.tags,
-			p.average_rating, p.total_reviews, p.is_active,
+			p.average_rating, p.total_reviews, COALESCE(p.is_active, TRUE),
 			p.created_at, p.updated_at,
 			c.name as category_name
 		FROM lounge_products p
@@ -233,7 +335,8 @@ func (r *LoungeBookingRepository) GetProductByID(productID uuid.UUID) (*models.L
 	var availableFrom, availableUntil, averageRating sql.NullString
 	var serviceDurationMinutes, stockQuantity, calories sql.NullInt64
 	var tags, availableDays, allergens []string
-	var stockStatus, productType, categoryName string
+	var stockStatus, productType string
+	var categoryName sql.NullString
 
 	err := r.db.QueryRow(query, productID).Scan(
 		&p.ID, &p.LoungeID, &p.CategoryID, &p.Name, &description,
@@ -248,7 +351,7 @@ func (r *LoungeBookingRepository) GetProductByID(productID uuid.UUID) (*models.L
 	)
 
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return r.GetSpecialPackageByID(productID)
 	}
 	if err != nil {
 		return nil, err
@@ -295,9 +398,102 @@ func (r *LoungeBookingRepository) GetProductByID(productID uuid.UUID) (*models.L
 	p.Tags = tags
 	p.AvailableDays = availableDays
 	p.Allergens = allergens
-	p.CategoryName = categoryName
+	if categoryName.Valid {
+		p.CategoryName = categoryName.String
+	}
 
 	return &p, nil
+}
+
+// GetSpecialPackageByID returns a special package by ID mapped to a LoungeProduct
+func (r *LoungeBookingRepository) GetSpecialPackageByID(packageID uuid.UUID) (*models.LoungeProduct, error) {
+	pkgQuery := `
+		SELECT 
+			id, lounge_id, package_name, description, price::text, image_url,
+			is_active, pax, transport_status, transport_mode::text,
+			"meal-status", "breakfast-status", "lunch-status", "evening-snack-status", "dinner-status",
+			created_at, updated_at
+		FROM lounge_special_packages
+		WHERE id = $1
+	`
+	var (
+		pkgID, pkgLoungeID                                             uuid.UUID
+		pkgName, priceStr                                              string
+		desc, imgURL                                                   sql.NullString
+		isActive                                                       bool
+		pax                                                            sql.NullInt64
+		transportStatus                                                sql.NullBool
+		transportMode                                                  sql.NullString
+		mealStatus, bfStatus, lunchStatus, evSnackStatus, dinnerStatus sql.NullBool
+		createdAt, updatedAt                                           time.Time
+	)
+
+	err := r.db.QueryRow(pkgQuery, packageID).Scan(
+		&pkgID, &pkgLoungeID, &pkgName, &desc, &priceStr, &imgURL,
+		&isActive, &pax, &transportStatus, &transportMode,
+		&mealStatus, &bfStatus, &lunchStatus, &evSnackStatus, &dinnerStatus,
+		&createdAt, &updatedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	pkgProduct := &models.LoungeProduct{
+		ID:             pkgID,
+		LoungeID:       pkgLoungeID,
+		Name:           pkgName,
+		ProductType:    models.LoungeProductTypePackage,
+		Price:          priceStr,
+		StockStatus:    models.LoungeProductStockStatusInStock,
+		IsAvailable:    isActive,
+		IsPreOrderable: true,
+		IsActive:       isActive,
+		CategoryName:   "Special Packages",
+		CreatedAt:      createdAt,
+		UpdatedAt:      updatedAt,
+	}
+	if desc.Valid {
+		pkgProduct.Description = &desc.String
+	}
+	if imgURL.Valid {
+		pkgProduct.ImageURL = &imgURL.String
+	}
+	if pax.Valid {
+		paxVal := int(pax.Int64)
+		pkgProduct.PaxCount = &paxVal
+	}
+	if transportMode.Valid && transportMode.String != "" {
+		pkgProduct.TransportMode = &transportMode.String
+	}
+	if transportStatus.Valid {
+		statusStr := "unavailable"
+		if transportStatus.Bool {
+			statusStr = "available"
+		}
+		pkgProduct.TransportStatus = &statusStr
+	}
+
+	meals := make(map[string]bool)
+	if bfStatus.Valid && bfStatus.Bool {
+		meals["breakfast"] = true
+	}
+	if lunchStatus.Valid && lunchStatus.Bool {
+		meals["lunch"] = true
+	}
+	if evSnackStatus.Valid && evSnackStatus.Bool {
+		meals["evening_snack"] = true
+	}
+	if dinnerStatus.Valid && dinnerStatus.Bool {
+		meals["dinner"] = true
+	}
+	if len(meals) > 0 {
+		pkgProduct.MealInclusions = meals
+	}
+
+	return pkgProduct, nil
 }
 
 // CreateProduct creates a new product for a lounge
@@ -553,21 +749,213 @@ func (r *LoungeBookingRepository) GetLoungeBookingByID(bookingID uuid.UUID) (*mo
 	}
 	booking.PreOrders = preOrders
 
+	// Get in-lounge orders
+	orders, oErr := r.GetOrdersByBookingID(bookingID)
+	if oErr == nil && len(orders) > 0 {
+		booking.Orders = orders
+	}
+
+	// Get transport bookings
+	masterIDStr := ""
+	if booking.MasterBookingID != nil {
+		masterIDStr = booking.MasterBookingID.String()
+	}
+	legType := string(booking.BookingType)
+	var transports []models.TransportBooking
+	transportQuery := `
+		SELECT 
+			tb.id, tb.booking_id, tb.user_id, tb.lounge_id, tb.pickup_location_id,
+			tb.vehicle_type, tb.vehicle_quantity, tb.transport_price, tb.transport_date, tb.transport_time,
+			tb.estimated_duration_minutes, tb.booking_reference, tb.status, tb.payment_status,
+			tb.payment_reference, tb.driver_id, tb.driver_assigned_at, tb.cancellation_reason,
+			tb.refund_status, tb.refund_amount, tb.created_at, tb.updated_at,
+			tb.lounge_transport_type,
+			COALESCE(l.lounge_name, '') as lounge_name,
+			COALESCE(ptl.location, '') as pickup_location_name
+		FROM transport_bookings tb
+		LEFT JOIN lounges l ON tb.lounge_id = l.id
+		LEFT JOIN lounge_transport_locations ptl ON tb.pickup_location_id = ptl.id
+		WHERE tb.status != 'cancelled'
+		  AND (
+			-- Direct match by specific lounge booking record ID
+			tb.booking_id = $1 OR tb.lounge_id = $1
+			OR
+			-- Linked via master booking OR physical lounge ID with STRICT leg-type matching
+			(
+				(
+					($3 != '' AND tb.booking_id = $3)
+					OR tb.lounge_id = $2
+				)
+				AND (
+					($4 = 'pre_trip' AND (
+						tb.lounge_transport_type IN ('pre_trip', 'user_to_lounge')
+						OR (tb.lounge_transport_type IS NULL AND tb.lounge_id = $2)
+					))
+					OR
+					($4 = 'post_trip' AND tb.lounge_transport_type IN ('post_trip', 'user_to_location'))
+					OR
+					($4 = 'transit' AND tb.lounge_transport_type = 'transit')
+					OR
+					($4 = 'standalone' AND (
+						tb.lounge_transport_type IS NULL 
+						OR tb.lounge_transport_type IN ('standalone', 'pre_trip', 'user_to_lounge')
+					) AND ($3 = '' OR tb.booking_id = $3))
+				)
+			)
+		  )
+		ORDER BY tb.created_at ASC
+	`
+	if tErr := r.db.Select(&transports, transportQuery, bookingID.String(), booking.LoungeID.String(), masterIDStr, legType); tErr == nil {
+		booking.Transport = transports
+	}
+
 	return &booking, nil
 }
 
 // GetLoungeBookingByReference returns a booking by reference
+// GetLoungeBookingByReference returns a booking by reference, master reference, or raw QR JSON
 func (r *LoungeBookingRepository) GetLoungeBookingByReference(reference string) (*models.LoungeBooking, error) {
+	cleanRef := strings.TrimSpace(reference)
+	var qrMasterRef string
+	if strings.HasPrefix(cleanRef, "{") {
+		var qrPayload struct {
+			Type             string   `json:"type"`
+			BookingReference string   `json:"booking_reference"`
+			BookingID        string   `json:"booking_id"`
+			MasterRef        string   `json:"master_reference"`
+			MasterID         string   `json:"master_booking_id"`
+			Ref              string   `json:"ref"`
+			LoungeRefs       []string `json:"lounge_references"`
+		}
+		if err := json.Unmarshal([]byte(cleanRef), &qrPayload); err == nil {
+			if qrPayload.MasterRef != "" {
+				qrMasterRef = qrPayload.MasterRef
+			}
+			if qrPayload.BookingReference != "" {
+				cleanRef = qrPayload.BookingReference
+			} else if qrPayload.MasterRef != "" {
+				cleanRef = qrPayload.MasterRef
+			} else if qrPayload.BookingID != "" {
+				cleanRef = qrPayload.BookingID
+			} else if qrPayload.MasterID != "" {
+				cleanRef = qrPayload.MasterID
+			} else if qrPayload.Ref != "" {
+				cleanRef = qrPayload.Ref
+			}
+		}
+	}
+
 	var bookingID uuid.UUID
 	query := `SELECT id FROM lounge_bookings WHERE booking_reference = $1`
-	err := r.db.Get(&bookingID, query, reference)
+	err := r.db.Get(&bookingID, query, cleanRef)
 	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
+		// Fallback 1: Check if cleanRef is a master booking reference
+		masterQuery := `
+			SELECT lb.id 
+			FROM lounge_bookings lb
+			JOIN bookings b ON lb.master_booking_id = b.id
+			WHERE b.booking_reference = $1 AND lb.status != 'cancelled'
+			ORDER BY 
+				CASE lb.booking_type
+					WHEN 'pre_trip' THEN 1
+					WHEN 'transit' THEN 2
+					WHEN 'post_trip' THEN 3
+					WHEN 'standalone' THEN 4
+					ELSE 5
+				END ASC,
+				lb.scheduled_arrival ASC
+			LIMIT 1`
+		mErr := r.db.Get(&bookingID, masterQuery, cleanRef)
+		if mErr != nil {
+			// Fallback 2: Check if cleanRef is master booking ID directly
+			mIDQuery := `
+				SELECT lb.id FROM lounge_bookings lb
+				WHERE lb.master_booking_id::text = $1 AND lb.status != 'cancelled'
+				ORDER BY 
+					CASE lb.booking_type
+						WHEN 'pre_trip' THEN 1
+						WHEN 'transit' THEN 2
+						WHEN 'post_trip' THEN 3
+						WHEN 'standalone' THEN 4
+						ELSE 5
+					END ASC,
+					lb.scheduled_arrival ASC
+				LIMIT 1`
+			if idErr := r.db.Get(&bookingID, mIDQuery, cleanRef); idErr != nil {
+				// Fallback 3: Check if cleanRef is a lounge booking UUID
+				if uid, parseErr := uuid.Parse(cleanRef); parseErr == nil {
+					bookingID = uid
+				} else {
+					return nil, nil
+				}
+			}
+		}
+	} else if err != nil {
 		return nil, err
 	}
-	return r.GetLoungeBookingByID(bookingID)
+
+	booking, err := r.GetLoungeBookingByID(bookingID)
+	if err != nil || booking == nil {
+		return booking, err
+	}
+
+	// Resolve master booking ID if missing on record but provided in QR payload
+	if booking.MasterBookingID == nil && qrMasterRef != "" {
+		var resolvedMasterID uuid.UUID
+		if rErr := r.db.Get(&resolvedMasterID, "SELECT id FROM bookings WHERE booking_reference = $1", qrMasterRef); rErr == nil {
+			booking.MasterBookingID = &resolvedMasterID
+			booking.MasterReference = qrMasterRef
+		}
+	}
+
+	// Populate MasterReference string
+	if booking.MasterBookingID != nil && booking.MasterReference == "" {
+		var mRef string
+		if rErr := r.db.Get(&mRef, "SELECT booking_reference FROM bookings WHERE id = $1", booking.MasterBookingID); rErr == nil {
+			booking.MasterReference = mRef
+		}
+	}
+
+	// Fetch all sibling lounge bookings under the same master booking
+	if booking.MasterBookingID != nil {
+		siblings, sErr := r.GetLoungeBookingsByBookingID(booking.MasterBookingID.String())
+		if sErr != nil {
+			log.Printf("ERROR: Failed to query sibling lounge bookings for master %s: %v", booking.MasterBookingID, sErr)
+		} else {
+			var related []models.LoungeBooking
+			var allLounges []models.LoungeBooking
+
+			// Build primary booking copy without cycle
+			primaryCopy := *booking
+			primaryCopy.RelatedBookings = nil
+			primaryCopy.LoungeBookings = nil
+			primaryCopy.AllLounges = nil
+			allLounges = append(allLounges, primaryCopy)
+
+			for _, sib := range siblings {
+				if sib.ID != booking.ID {
+					// Get full details including guests, pre-orders, and transport
+					if fullSib, fErr := r.GetLoungeBookingByID(sib.ID); fErr == nil && fullSib != nil {
+						related = append(related, *fullSib)
+						allLounges = append(allLounges, *fullSib)
+					} else {
+						related = append(related, sib)
+						allLounges = append(allLounges, sib)
+					}
+				}
+			}
+			booking.RelatedBookings = related
+			booking.LoungeBookings = allLounges
+			booking.AllLounges = allLounges
+		}
+	} else {
+		// Single standalone booking with no master booking
+		primaryCopy := *booking
+		booking.LoungeBookings = []models.LoungeBooking{primaryCopy}
+		booking.AllLounges = []models.LoungeBooking{primaryCopy}
+	}
+
+	return booking, nil
 }
 
 // GetLoungeBookingsByBookingID returns all lounge bookings associated with a master booking ID
@@ -585,8 +973,16 @@ func (r *LoungeBookingRepository) GetLoungeBookingsByBookingID(masterBookingID s
 			l.lounge_name, l.address as lounge_address
 		FROM lounge_bookings lb
 		JOIN lounges l ON lb.lounge_id = l.id
-		WHERE lb.master_booking_id = $1
-		ORDER BY lb.created_at ASC
+		WHERE (lb.master_booking_id::text = $1) AND lb.status != 'cancelled'
+		ORDER BY 
+			CASE lb.booking_type
+				WHEN 'pre_trip' THEN 1
+				WHEN 'transit' THEN 2
+				WHEN 'post_trip' THEN 3
+				WHEN 'standalone' THEN 4
+				ELSE 5
+			END ASC,
+			lb.scheduled_arrival ASC
 	`
 
 	rows, err := r.db.Query(query, masterBookingID)
@@ -780,15 +1176,34 @@ func (r *LoungeBookingRepository) ConfirmLoungeBooking(bookingID uuid.UUID) erro
 	return r.UpdateLoungeBookingStatus(bookingID, models.LoungeBookingStatusConfirmed)
 }
 
-// CancelLoungeBooking cancels a booking with reason
-func (r *LoungeBookingRepository) CancelLoungeBooking(bookingID uuid.UUID, reason *string) error {
+// CancelLoungeBooking cancels a booking with reason, for the passenger who owns
+// it. Its Special Assistance requests that are still requested or acknowledged
+// are cancelled in the same transaction (SCRUM-14). It returns how many were.
+func (r *LoungeBookingRepository) CancelLoungeBooking(bookingID, passengerID uuid.UUID, reason *string) (int, error) {
+	tx, err := r.db.Beginx()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
 	query := `
 		UPDATE lounge_bookings 
 		SET status = 'cancelled', cancelled_at = NOW(), cancellation_reason = $2, updated_at = NOW()
 		WHERE id = $1
 	`
-	_, err := r.db.Exec(query, bookingID, reason)
-	return err
+	if _, err := tx.Exec(query, bookingID, reason); err != nil {
+		return 0, err
+	}
+
+	assistance, err := cancelAssistanceRequestsTx(tx, assistanceScopeLoungeBooking, bookingID.String(), passengerID.String(), assistanceNoteLoungeCancelled)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return assistance.Cancelled, nil
 }
 
 // CheckInGuest marks a guest as checked in
@@ -852,6 +1267,7 @@ func (r *LoungeBookingRepository) CreateLoungeOrder(order *models.LoungeOrder, i
 
 	order.ID = uuid.New()
 	order.OrderNumber = models.GenerateLoungeOrderNumber()
+	order.OrderReference = order.OrderNumber
 	order.Status = models.LoungeOrderStatusPending
 	order.PaymentStatus = models.LoungeOrderPaymentStatusPending
 	order.CreatedAt = time.Now()
@@ -859,12 +1275,12 @@ func (r *LoungeBookingRepository) CreateLoungeOrder(order *models.LoungeOrder, i
 
 	orderQuery := `
 		INSERT INTO lounge_orders (
-			id, lounge_booking_id, lounge_id, order_number, subtotal, 
-			discount_amount, total_amount, status, payment_status, notes, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			id, lounge_booking_id, lounge_id, user_id, order_reference, order_type, subtotal, 
+			discount_amount, total_amount, order_status, payment_status, special_instructions, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, 'in_lounge', $6, $7, $8, $9, $10, $11, $12, $13)
 	`
 	_, err = tx.Exec(orderQuery,
-		order.ID, order.LoungeBookingID, order.LoungeID, order.OrderNumber,
+		order.ID, order.LoungeBookingID, order.LoungeID, order.UserID, order.OrderNumber,
 		order.Subtotal, order.DiscountAmount, order.TotalAmount,
 		order.Status, order.PaymentStatus, order.Notes,
 		order.CreatedAt, order.UpdatedAt,
@@ -874,17 +1290,22 @@ func (r *LoungeBookingRepository) CreateLoungeOrder(order *models.LoungeOrder, i
 	}
 
 	itemQuery := `
-		INSERT INTO lounge_order_items (id, order_id, product_id, product_name, quantity, unit_price, total_price, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO lounge_order_items (id, order_id, product_id, product_name, product_type, quantity, unit_price, total_price, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 	`
 	for i := range items {
 		items[i].ID = uuid.New()
 		items[i].OrderID = order.ID
 		items[i].CreatedAt = time.Now()
 
+		prodType := items[i].ProductType
+		if prodType == "" {
+			prodType = "product"
+		}
+
 		_, err = tx.Exec(itemQuery,
 			items[i].ID, items[i].OrderID, items[i].ProductID,
-			items[i].ProductName, items[i].Quantity, items[i].UnitPrice,
+			items[i].ProductName, prodType, items[i].Quantity, items[i].UnitPrice,
 			items[i].TotalPrice, items[i].CreatedAt,
 		)
 		if err != nil {
@@ -904,9 +1325,9 @@ func (r *LoungeBookingRepository) CreateLoungeOrder(order *models.LoungeOrder, i
 func (r *LoungeBookingRepository) GetOrdersByBookingID(bookingID uuid.UUID) ([]models.LoungeOrder, error) {
 	var orders []models.LoungeOrder
 	query := `
-		SELECT id, lounge_booking_id, lounge_id, order_number, subtotal, 
-		       discount_amount, total_amount, status, payment_status, 
-		       payment_method, notes, prepared_by_staff, served_by_staff, 
+		SELECT id, lounge_booking_id, lounge_id, user_id, order_reference as order_number, order_reference, subtotal, 
+		       discount_amount, total_amount, order_status as status, payment_status, 
+		       payment_method, special_instructions as notes, NULL::uuid as prepared_by_staff, served_by_user_id as served_by_staff, 
 		       created_at, updated_at
 		FROM lounge_orders
 		WHERE lounge_booking_id = $1
@@ -921,7 +1342,7 @@ func (r *LoungeBookingRepository) GetOrdersByBookingID(bookingID uuid.UUID) ([]m
 	for i := range orders {
 		var items []models.LoungeOrderItem
 		itemQuery := `
-			SELECT id, order_id, product_id, product_name, quantity, unit_price, total_price, created_at
+			SELECT id, order_id, product_id, product_name, product_type, quantity, unit_price, total_price, created_at
 			FROM lounge_order_items
 			WHERE order_id = $1
 			ORDER BY created_at ASC
@@ -936,10 +1357,57 @@ func (r *LoungeBookingRepository) GetOrdersByBookingID(bookingID uuid.UUID) ([]m
 	return orders, nil
 }
 
+// GetLoungeOrderByID returns a single order by ID
+func (r *LoungeBookingRepository) GetLoungeOrderByID(orderID uuid.UUID) (*models.LoungeOrder, error) {
+	var order models.LoungeOrder
+	query := `
+		SELECT id, lounge_booking_id, lounge_id, user_id, order_reference as order_number, order_reference, subtotal, 
+		       discount_amount, total_amount, order_status as status, payment_status, 
+		       payment_method, special_instructions as notes, NULL::uuid as prepared_by_staff, served_by_user_id as served_by_staff, 
+		       created_at, updated_at
+		FROM lounge_orders
+		WHERE id = $1
+	`
+	err := r.db.Get(&order, query, orderID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	// Get items for the order
+	var items []models.LoungeOrderItem
+	itemQuery := `
+		SELECT id, order_id, product_id, product_name, product_type, quantity, unit_price, total_price, created_at
+		FROM lounge_order_items
+		WHERE order_id = $1
+		ORDER BY created_at ASC
+	`
+	err = r.db.Select(&items, itemQuery, orderID)
+	if err != nil {
+		return nil, err
+	}
+	order.Items = items
+
+	return &order, nil
+}
+
 // UpdateOrderStatus updates order status
 func (r *LoungeBookingRepository) UpdateOrderStatus(orderID uuid.UUID, status models.LoungeOrderStatus) error {
-	query := `UPDATE lounge_orders SET status = $2, updated_at = NOW() WHERE id = $1`
+	query := `UPDATE lounge_orders SET order_status = $2, updated_at = NOW() WHERE id = $1`
 	_, err := r.db.Exec(query, orderID, status)
+	return err
+}
+
+// UpdateOrderPaymentStatus updates the payment status, method, and potentially reference of an order
+func (r *LoungeBookingRepository) UpdateOrderPaymentStatus(orderID uuid.UUID, paymentStatus models.LoungeOrderPaymentStatus, paymentMethod *string, notes *string) error {
+	query := `
+		UPDATE lounge_orders 
+		SET payment_status = $2, payment_method = $3, payment_reference = COALESCE($4, payment_reference), paid_at = NOW(), updated_at = NOW()
+		WHERE id = $1
+	`
+	_, err := r.db.Exec(query, orderID, paymentStatus, paymentMethod, notes)
 	return err
 }
 
@@ -1029,7 +1497,7 @@ func (r *LoungeBookingRepository) GetLoungeRecommendationStats(loungeIDs []uuid.
 		WHERE lounge_id = ANY($1)
 		GROUP BY lounge_id
 	`
-	
+
 	rows, err := r.db.Queryx(query, pq.Array(loungeIDs))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get lounge recommendation stats: %w", err)
@@ -1044,13 +1512,13 @@ func (r *LoungeBookingRepository) GetLoungeRecommendationStats(loungeIDs []uuid.
 		if err := rows.Scan(&loungeID, &monthlyBookings, &currentActiveGuests); err != nil {
 			return nil, fmt.Errorf("failed to scan stats row: %w", err)
 		}
-		
+
 		stats[loungeID] = models.LoungeRecommendationStats{
 			MonthlyBookings:     monthlyBookings,
 			CurrentActiveGuests: currentActiveGuests,
 		}
 	}
-	
+
 	// Ensure all requested lounges have an entry (default 0)
 	for _, id := range loungeIDs {
 		if _, exists := stats[id]; !exists {

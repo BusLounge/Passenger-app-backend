@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,31 +57,31 @@ const (
 
 // BusIntentPayload stores bus booking intent data in JSONB
 type BusIntentPayload struct {
-	ScheduledTripID   string             `json:"scheduled_trip_id"`
-	BoardingStopID    *string            `json:"boarding_stop_id,omitempty"`
-	BoardingStopName  string             `json:"boarding_stop_name"`
-	AlightingStopID   *string            `json:"alighting_stop_id,omitempty"`
-	AlightingStopName string             `json:"alighting_stop_name"`
-	Seats             []BusIntentSeat    `json:"seats"`
-	PassengerName     string             `json:"passenger_name"`
-	PassengerPhone    string             `json:"passenger_phone"`
-	PassengerEmail    *string            `json:"passenger_email,omitempty"`
-	SpecialRequests   *string            `json:"special_requests,omitempty"`
-	SearchFromLounge  *string            `json:"search_from_lounge,omitempty"`
-	SearchToLounge    *string            `json:"search_to_lounge,omitempty"`
-	TripInfo          *BusIntentTripInfo `json:"trip_info,omitempty"` // Denormalized for display
+	ScheduledTripID   string                `json:"scheduled_trip_id"`
+	BoardingStopID    *string               `json:"boarding_stop_id,omitempty"`
+	BoardingStopName  string                `json:"boarding_stop_name"`
+	AlightingStopID   *string               `json:"alighting_stop_id,omitempty"`
+	AlightingStopName string                `json:"alighting_stop_name"`
+	Seats             []BusIntentSeat       `json:"seats"`
+	PassengerName     string                `json:"passenger_name"`
+	PassengerPhone    string                `json:"passenger_phone"`
+	PassengerEmail    *string               `json:"passenger_email,omitempty"`
+	SpecialRequests   *string               `json:"special_requests,omitempty"`
+	SearchFromLounge  *string               `json:"search_from_lounge,omitempty"`
+	SearchToLounge    *string               `json:"search_to_lounge,omitempty"`
+	TripInfo          *BusIntentTripInfo    `json:"trip_info,omitempty"` // Denormalized for display
 	Legs              []BusIntentLegPayload `json:"legs,omitempty"`
-	ReturnTrip        *BusIntentPayload  `json:"return_trip,omitempty"` // Added for round trip
+	ReturnTrip        *BusIntentPayload     `json:"return_trip,omitempty"` // Added for round trip
 }
 
 // BusIntentLegPayload stores leg details for a transit bus booking intent
 type BusIntentLegPayload struct {
-	ScheduledTripID   string             `json:"scheduled_trip_id"`
-	BoardingStopID    *string            `json:"boarding_stop_id,omitempty"`
-	BoardingStopName  string             `json:"boarding_stop_name"`
-	AlightingStopID   *string            `json:"alighting_stop_id,omitempty"`
-	AlightingStopName string             `json:"alighting_stop_name"`
-	Seats             []BusIntentSeat    `json:"seats"`
+	ScheduledTripID   string          `json:"scheduled_trip_id"`
+	BoardingStopID    *string         `json:"boarding_stop_id,omitempty"`
+	BoardingStopName  string          `json:"boarding_stop_name"`
+	AlightingStopID   *string         `json:"alighting_stop_id,omitempty"`
+	AlightingStopName string          `json:"alighting_stop_name"`
+	Seats             []BusIntentSeat `json:"seats"`
 }
 
 // BusIntentSeat represents a seat selection in bus intent
@@ -105,27 +106,27 @@ type BusIntentTripInfo struct {
 
 // LoungeIntentPayload stores lounge booking intent data in JSONB
 type LoungeIntentPayload struct {
-	LoungeID         string                 `json:"lounge_id"`
-	LoungeName       string                 `json:"lounge_name"`
-	LoungeAddress    *string                `json:"lounge_address,omitempty"`
-	PricingType      string                 `json:"pricing_type"`  // "1_hour", "2_hours", "3_hours", "until_bus"
-	Date             string                 `json:"date"`          // "2025-12-15"
-	CheckInTime      string                 `json:"check_in_time"` // "09:00"
-	CheckOutTime     *string                `json:"check_out_time,omitempty"`
-	GuestCount       int                    `json:"guest_count"` // Total: primary + additional guests
-	Guests           []LoungeIntentGuest    `json:"guests"`
-	PreOrders        []LoungeIntentPreOrder `json:"pre_orders,omitempty"`
-	PricePerGuest    float64                `json:"price_per_guest"`
-	BasePrice        float64                `json:"base_price"` // price_per_guest * guest_count
-	PreOrderTotal    float64                `json:"pre_order_total"`
-	TotalPrice       float64                `json:"total_price"` // base_price + pre_order_total
+	LoungeID      string                 `json:"lounge_id"`
+	LoungeName    string                 `json:"lounge_name"`
+	LoungeAddress *string                `json:"lounge_address,omitempty"`
+	PricingType   string                 `json:"pricing_type"`  // "1_hour", "2_hours", "3_hours", "until_bus"
+	Date          string                 `json:"date"`          // "2025-12-15"
+	CheckInTime   string                 `json:"check_in_time"` // "09:00"
+	CheckOutTime  *string                `json:"check_out_time,omitempty"`
+	GuestCount    int                    `json:"guest_count"` // Total: primary + additional guests
+	Guests        []LoungeIntentGuest    `json:"guests"`
+	PreOrders     []LoungeIntentPreOrder `json:"pre_orders,omitempty"`
+	PricePerGuest float64                `json:"price_per_guest"`
+	BasePrice     float64                `json:"base_price"` // price_per_guest * guest_count
+	PreOrderTotal float64                `json:"pre_order_total"`
+	TotalPrice    float64                `json:"total_price"` // base_price + pre_order_total
 
 	// Legacy transport fields sent by the mobile app inside lounge intent
-	TransportType             *string  `json:"transport_type,omitempty"`
-	TransportPickupLocation   *string  `json:"transport_pickup_location,omitempty"`
-	TransportPickupLocationID *string  `json:"transport_pickup_location_id,omitempty"`
-	TransportCost             *string  `json:"transport_cost,omitempty"`
-	TransportTime             *string  `json:"transport_time,omitempty"`
+	TransportType             *string `json:"transport_type,omitempty"`
+	TransportPickupLocation   *string `json:"transport_pickup_location,omitempty"`
+	TransportPickupLocationID *string `json:"transport_pickup_location_id,omitempty"`
+	TransportCost             *string `json:"transport_cost,omitempty"`
+	TransportTime             *string `json:"transport_time,omitempty"`
 
 	// Return lounge nested to avoid booking_intents table changes
 	ReturnLounge *LoungeIntentPayload `json:"return_lounge,omitempty"`
@@ -151,19 +152,39 @@ type LoungeIntentPreOrder struct {
 
 // PricingSnapshot stores server-calculated prices at intent creation
 type PricingSnapshot struct {
-	BusFare               float64             `json:"bus_fare"`
-	ReturnBusFare         float64             `json:"return_bus_fare,omitempty"`
-	PreLoungeFare         float64             `json:"pre_lounge_fare"`
-	ReturnPreLoungeFare   float64             `json:"return_pre_lounge_fare,omitempty"`
-	TransitLoungeFare     float64             `json:"transit_lounge_fare"`
-	PostLoungeFare        float64             `json:"post_lounge_fare"`
-	ReturnPostLoungeFare  float64             `json:"return_post_lounge_fare,omitempty"`
-	TransportFare         float64             `json:"transport_fare,omitempty"`
-	Total                 float64             `json:"total"`
-	Currency          string              `json:"currency"`
-	CalculatedAt      time.Time           `json:"calculated_at"`
-	SeatPrices        map[string]float64  `json:"seat_prices,omitempty"` // seat_id -> price
-	DiscountApplied   *IntentDiscountInfo `json:"discount_applied,omitempty"`
+	BusFare              float64             `json:"bus_fare"`
+	ReturnBusFare        float64             `json:"return_bus_fare,omitempty"`
+	PreLoungeFare        float64             `json:"pre_lounge_fare"`
+	ReturnPreLoungeFare  float64             `json:"return_pre_lounge_fare,omitempty"`
+	TransitLoungeFare    float64             `json:"transit_lounge_fare"`
+	PostLoungeFare       float64             `json:"post_lounge_fare"`
+	ReturnPostLoungeFare float64             `json:"return_post_lounge_fare,omitempty"`
+	TransportFare        float64             `json:"transport_fare,omitempty"`
+	BusAssistanceFare    float64             `json:"bus_assistance_fare,omitempty"` // Sum of bus assistance draft prices (tier price per traveler per trip)
+	Total                float64             `json:"total"`
+	Currency             string              `json:"currency"`
+	CalculatedAt         time.Time           `json:"calculated_at"`
+	SeatPrices           map[string]float64  `json:"seat_prices,omitempty"` // seat_id -> price
+	DiscountApplied      *IntentDiscountInfo `json:"discount_applied,omitempty"`
+}
+
+// RecalculateTotal returns the amount the passenger pays for this snapshot:
+// the bus fare less any discount, plus every lounge fare and the bus assistance
+// fare. Every call that changes a fare must use it, so no line is dropped or
+// counted twice.
+func (p PricingSnapshot) RecalculateTotal() float64 {
+	discount := 0.0
+	if p.DiscountApplied != nil {
+		discount = p.DiscountApplied.DiscountAmount
+	}
+	total := (p.BusFare - discount) +
+		p.PreLoungeFare + p.TransitLoungeFare + p.PostLoungeFare +
+		p.ReturnPreLoungeFare + p.ReturnPostLoungeFare +
+		p.BusAssistanceFare
+	if total < 0 {
+		total = 0
+	}
+	return math.Round(total*100) / 100
 }
 
 // IntentDiscountInfo stores discount information
@@ -188,7 +209,6 @@ type TransportIntentPayload struct {
 
 // TransportIntentPayloads is a slice of TransportIntentPayload that implements Scanner/Valuer
 type TransportIntentPayloads []TransportIntentPayload
-
 
 // ============================================================================
 // JSONB SCANNER/VALUER IMPLEMENTATIONS
@@ -292,60 +312,30 @@ type BookingIntent struct {
 	IntentType BookingIntentType   `json:"intent_type" db:"intent_type"`
 	Status     BookingIntentStatus `json:"status" db:"status"`
 
-	// JSONB payloads (nullable in DB)
-	BusIntent            *BusIntentPayload    `json:"bus_intent,omitempty" db:"bus_intent"`
-	ReturnBusIntent      *BusIntentPayload    `json:"return_bus_intent,omitempty" db:"return_bus_intent"`
-	PreTripLoungeIntent  *LoungeIntentPayload `json:"pre_trip_lounge_intent,omitempty" db:"pre_trip_lounge_intent"`
-	TransitLoungeIntent  *LoungeIntentPayload `json:"transit_lounge_intent,omitempty" db:"transit_lounge_intent"`
-	PostTripLoungeIntent *LoungeIntentPayload `json:"post_trip_lounge_intent,omitempty" db:"post_trip_lounge_intent"`
-	ReturnPreTripLoungeIntent  *LoungeIntentPayload `json:"return_pre_trip_lounge_intent,omitempty" db:"return_pre_trip_lounge_intent"`
-	ReturnPostTripLoungeIntent *LoungeIntentPayload `json:"return_post_trip_lounge_intent,omitempty" db:"return_post_trip_lounge_intent"`
-	TransportIntents     TransportIntentPayloads `json:"transport_intents,omitempty" db:"transport_intents"`
+	// Financial Details
+	TotalAmount     float64         `json:"total_amount" db:"total_amount"`
+	Currency        string          `json:"currency" db:"currency"`
+	PricingSnapshot PricingSnapshot `json:"pricing_snapshot" db:"pricing_snapshot"`
 
-	// Pricing (server-calculated, stored at intent time)
-	BusFare           float64         `json:"bus_fare" db:"bus_fare"`
-	PreLoungeFare     float64         `json:"pre_lounge_fare" db:"pre_lounge_fare"`
-	TransitLoungeFare float64         `json:"transit_lounge_fare" db:"transit_lounge_fare"`
-	PostLoungeFare    float64         `json:"post_lounge_fare" db:"post_lounge_fare"`
-	ReturnPreLoungeFare float64     `json:"return_pre_lounge_fare,omitempty" db:"-"`
-	ReturnPostLoungeFare float64    `json:"return_post_lounge_fare,omitempty" db:"-"`
-	TotalAmount       float64         `json:"total_amount" db:"total_amount"`
-	Currency          string          `json:"currency" db:"currency"`
-	PricingSnapshot   PricingSnapshot `json:"pricing_snapshot" db:"pricing_snapshot"`
+	// Passenger Contact Details
+	PassengerName  *string `json:"passenger_name,omitempty" db:"passenger_name"`
+	PassengerPhone *string `json:"passenger_phone,omitempty" db:"passenger_phone"`
 
-	// Payment tracking
-	PaymentReference       *string              `json:"payment_reference,omitempty" db:"payment_reference"`
-	PaymentStatus          *IntentPaymentStatus `json:"payment_status,omitempty" db:"payment_status"`
-	PaymentGateway         string               `json:"payment_gateway" db:"payment_gateway"`
-	PaymentUID             *string              `json:"payment_uid,omitempty" db:"payment_uid"`                           // PAYable unique transaction ID
-	PaymentStatusIndicator *string              `json:"payment_status_indicator,omitempty" db:"payment_status_indicator"` // PAYable status check token
+	// Timestamps for the booking lifecycle
+	ExpiresAt   time.Time  `json:"expires_at" db:"expires_at"`
+	ConfirmedAt *time.Time `json:"confirmed_at,omitempty" db:"confirmed_at"`
+	ExpiredAt   *time.Time `json:"expired_at,omitempty" db:"expired_at"`
 
-	// Passenger info (extracted from bus_intent for convenience)
-	PassengerName  string `json:"passenger_name,omitempty" db:"passenger_name"`
-	PassengerPhone string `json:"passenger_phone,omitempty" db:"passenger_phone"`
-
-	// Result references (filled AFTER confirmation)
-	BusBookingID           *uuid.UUID `json:"bus_booking_id,omitempty" db:"bus_booking_id"`
-	ReturnBusBookingID     *uuid.UUID `json:"return_bus_booking_id,omitempty" db:"return_bus_booking_id"`
-	PreLoungeBookingID     *uuid.UUID `json:"pre_lounge_booking_id,omitempty" db:"pre_lounge_booking_id"`
-	TransitLoungeBookingID *uuid.UUID `json:"transit_lounge_booking_id,omitempty" db:"transit_lounge_booking_id"`
-	PostLoungeBookingID    *uuid.UUID `json:"post_lounge_booking_id,omitempty" db:"post_lounge_booking_id"`
-	ReturnPreLoungeBookingID  *uuid.UUID `json:"return_pre_lounge_booking_id,omitempty" db:"return_pre_lounge_booking_id"`
-	ReturnPostLoungeBookingID *uuid.UUID `json:"return_post_lounge_booking_id,omitempty" db:"return_post_lounge_booking_id"`
-	TransportBookingIDs    []uuid.UUID `json:"transport_booking_ids,omitempty" db:"-"`
-
-	// TTL Management
-	ExpiresAt time.Time `json:"expires_at" db:"expires_at"`
-
-	// Timestamps
-	PaymentInitiatedAt *time.Time `json:"payment_initiated_at,omitempty" db:"payment_initiated_at"`
-	ConfirmedAt        *time.Time `json:"confirmed_at,omitempty" db:"confirmed_at"`
-	ExpiredAt          *time.Time `json:"expired_at,omitempty" db:"expired_at"`
-	CreatedAt          time.Time  `json:"created_at" db:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at" db:"updated_at"`
-
-	// Idempotency
+	// Prevents accidental double bookings
 	IdempotencyKey *string `json:"idempotency_key,omitempty" db:"idempotency_key"`
+
+	// Record-keeping Timestamps
+	CreatedAt time.Time `json:"created_at" db:"created_at"`
+	UpdatedAt time.Time `json:"updated_at" db:"updated_at"`
+
+	// Pre-loaded relational records (Not saved into this DB row directly)
+	Legs            []BookingIntentLeg `json:"legs,omitempty" db:"-"`
+	PaymentAttempts []PaymentAttempt   `json:"payment_attempts,omitempty" db:"-"`
 }
 
 // IsExpired checks if the intent has passed its TTL
@@ -391,8 +381,8 @@ type CreateBookingIntentRequest struct {
 	IntentType BookingIntentType `json:"intent_type" binding:"required"`
 
 	// Bus booking data (required for bus_only and combined)
-	Bus       *BusIntentRequest `json:"bus,omitempty"`
-	
+	Bus *BusIntentRequest `json:"bus,omitempty"`
+
 	// Optional return bus for round-trips
 	ReturnBus *BusIntentRequest `json:"return_bus,omitempty"`
 
@@ -453,10 +443,13 @@ type BusIntentSeatRequest struct {
 
 // LoungeIntentRequest represents lounge booking request data
 type LoungeIntentRequest struct {
-	LoungeID         string                        `json:"lounge_id" binding:"required"`
-	PricingType      string                        `json:"pricing_type" binding:"required"` // "1_hour", "2_hours", "3_hours", "until_bus"
-	Guests           []LoungeIntentGuestRequest    `json:"guests" binding:"required,min=1"`
-	PreOrders        []LoungeIntentPreOrderRequest `json:"pre_orders,omitempty"`
+	LoungeID     string                        `json:"lounge_id" binding:"required"`
+	PricingType  string                        `json:"pricing_type" binding:"required"` // "1_hour", "2_hours", "3_hours", "until_bus"
+	Date         string                        `json:"date,omitempty"`                  // e.g. "2025-12-15"
+	CheckInTime  string                        `json:"check_in_time,omitempty"`         // e.g. "09:00"
+	CheckOutTime *string                       `json:"check_out_time,omitempty"`
+	Guests       []LoungeIntentGuestRequest    `json:"guests" binding:"required,min=1"`
+	PreOrders    []LoungeIntentPreOrderRequest `json:"pre_orders,omitempty"`
 
 	// Transport / Pickup details sent by mobile app
 	TransportType             *string `json:"transport_type,omitempty"`
@@ -489,7 +482,6 @@ type TransportIntentRequest struct {
 	TransportTime            string  `json:"transport_time" binding:"required"`
 	EstimatedDurationMinutes *int    `json:"estimated_duration_minutes,omitempty"`
 }
-
 
 // Validate validates the booking intent request
 func (r *CreateBookingIntentRequest) Validate() error {
@@ -590,15 +582,17 @@ type BookingIntentResponse struct {
 
 // PriceBreakdown shows pricing details
 type PriceBreakdown struct {
-	BusFare           float64 `json:"bus_fare"`
-	ReturnBusFare     float64 `json:"return_bus_fare,omitempty"`
-	PreLoungeFare     float64 `json:"pre_lounge_fare"`
-	TransitLoungeFare float64 `json:"transit_lounge_fare"`
-	PostLoungeFare    float64 `json:"post_lounge_fare"`
-	ReturnPreLoungeFare float64 `json:"return_pre_lounge_fare,omitempty"`
-	ReturnPostLoungeFare float64 `json:"return_post_lounge_fare,omitempty"`
-	Total             float64 `json:"total"`
-	Currency          string  `json:"currency"`
+	BusFare              float64             `json:"bus_fare"`
+	ReturnBusFare        float64             `json:"return_bus_fare,omitempty"`
+	PreLoungeFare        float64             `json:"pre_lounge_fare"`
+	TransitLoungeFare    float64             `json:"transit_lounge_fare"`
+	PostLoungeFare       float64             `json:"post_lounge_fare"`
+	ReturnPreLoungeFare  float64             `json:"return_pre_lounge_fare,omitempty"`
+	ReturnPostLoungeFare float64             `json:"return_post_lounge_fare,omitempty"`
+	BusAssistanceFare    float64             `json:"bus_assistance_fare,omitempty"`
+	Total                float64             `json:"total"`
+	Currency             string              `json:"currency"`
+	DiscountApplied      *IntentDiscountInfo `json:"discount_applied,omitempty"`
 }
 
 // InitiatePaymentResponse is returned when initiating payment
@@ -616,19 +610,20 @@ type InitiatePaymentResponse struct {
 type ConfirmBookingRequest struct {
 	IntentID         string  `json:"intent_id" binding:"required"`
 	PaymentReference *string `json:"payment_reference,omitempty"` // Optional if webhook already set it
+	PaymentGateway   *string `json:"payment_gateway,omitempty"`   // Specifies how the user paid (e.g. "internal_wallet")
 }
 
 // ConfirmBookingResponse is returned after successful confirmation
 type ConfirmBookingResponse struct {
 	MasterReference string `json:"master_reference"` // Overall booking reference
 
-	BusBooking           *ConfirmedBusBooking    `json:"bus_booking,omitempty"`
-	ReturnBusBooking     *ConfirmedBusBooking    `json:"return_bus_booking,omitempty"`
-	PreLoungeBooking     *ConfirmedLoungeBooking `json:"pre_lounge_booking,omitempty"`
-	TransitLoungeBooking *ConfirmedLoungeBooking `json:"transit_lounge_booking,omitempty"`
-	PostLoungeBooking    *ConfirmedLoungeBooking `json:"post_lounge_booking,omitempty"`
-	ReturnPreLoungeBooking     *ConfirmedLoungeBooking `json:"return_pre_lounge_booking,omitempty"`
-	ReturnPostLoungeBooking    *ConfirmedLoungeBooking `json:"return_post_lounge_booking,omitempty"`
+	BusBooking              *ConfirmedBusBooking    `json:"bus_booking,omitempty"`
+	ReturnBusBooking        *ConfirmedBusBooking    `json:"return_bus_booking,omitempty"`
+	PreLoungeBooking        *ConfirmedLoungeBooking `json:"pre_lounge_booking,omitempty"`
+	TransitLoungeBooking    *ConfirmedLoungeBooking `json:"transit_lounge_booking,omitempty"`
+	PostLoungeBooking       *ConfirmedLoungeBooking `json:"post_lounge_booking,omitempty"`
+	ReturnPreLoungeBooking  *ConfirmedLoungeBooking `json:"return_pre_lounge_booking,omitempty"`
+	ReturnPostLoungeBooking *ConfirmedLoungeBooking `json:"return_post_lounge_booking,omitempty"`
 
 	TotalPaid float64 `json:"total_paid"`
 	Currency  string  `json:"currency"`
@@ -645,9 +640,12 @@ type ConfirmedBusBooking struct {
 
 // ConfirmedLoungeBooking represents the confirmed lounge booking details
 type ConfirmedLoungeBooking struct {
-	ID        uuid.UUID `json:"id"`
-	Reference string    `json:"reference"`
-	QRCode    *string   `json:"qr_code,omitempty"`
+	ID          uuid.UUID  `json:"id"`
+	Reference   string     `json:"reference"`
+	QRCode      *string    `json:"qr_code,omitempty"`
+	TotalAmount float64    `json:"total_amount,omitempty"`
+	LoungeID    *uuid.UUID `json:"lounge_id,omitempty"`
+	LoungeName  string     `json:"lounge_name,omitempty"`
 }
 
 // GetIntentStatusResponse is the response for getting intent status
@@ -662,6 +660,33 @@ type GetIntentStatusResponse struct {
 	// Booking results (if confirmed)
 	Bookings *ConfirmBookingResponse `json:"bookings,omitempty"`
 }
+
+// ============================================================================
+// INVALID PRE-ORDER ERROR
+// ============================================================================
+
+// Reasons a lounge pre-order is refused (InvalidPreOrderError.Reason)
+const (
+	PreOrderInvalidProductID = "INVALID_PRODUCT_ID"
+	PreOrderProductNotFound  = "PRODUCT_NOT_FOUND"
+	PreOrderOtherLounge      = "PRODUCT_OF_ANOTHER_LOUNGE"
+	PreOrderProductInactive  = "PRODUCT_INACTIVE"
+	PreOrderNotOrderable     = "PRODUCT_NOT_ORDERABLE"
+	PreOrderInvalidQuantity  = "INVALID_QUANTITY"
+	// Lounges list special assistance as an amenity; it isn't sold.
+	PreOrderAssistanceNotSold = "ASSISTANCE_NOT_SOLD"
+)
+
+// InvalidPreOrderError is returned when a lounge pre-order names a product the
+// passenger can't buy at that lounge: an unknown product, one of another lounge,
+// or one that is switched off. Handlers return it as 422.
+type InvalidPreOrderError struct {
+	ProductID string
+	Reason    string
+	Message   string
+}
+
+func (e *InvalidPreOrderError) Error() string { return e.Message }
 
 // ============================================================================
 // PARTIAL AVAILABILITY ERROR
@@ -715,4 +740,119 @@ type Alternative struct {
 
 func (e *PartialAvailabilityError) Error() string {
 	return e.Message
+}
+
+// GetBusIntent retrieves the outbound bus intent payload from the legs
+func (i *BookingIntent) GetBusIntent() *BusIntentPayload {
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeBusOutbound {
+			var payload BusIntentPayload
+			if err := json.Unmarshal(leg.LegIntent, &payload); err == nil {
+				// Inject return trip if present in a return leg for backwards compatibility
+				returnPayload := i.GetReturnBusIntent()
+				if returnPayload != nil {
+					payload.ReturnTrip = returnPayload
+				}
+				return &payload
+			}
+		}
+	}
+	return nil
+}
+
+// GetReturnBusIntent retrieves the return bus intent payload
+func (i *BookingIntent) GetReturnBusIntent() *BusIntentPayload {
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeBusReturn {
+			var payload BusIntentPayload
+			if err := json.Unmarshal(leg.LegIntent, &payload); err == nil {
+				return &payload
+			}
+		}
+	}
+	return nil
+}
+
+func (i *BookingIntent) GetPreTripLoungeIntent() *LoungeIntentPayload {
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeLoungePreOutbound {
+			var payload LoungeIntentPayload
+			if err := json.Unmarshal(leg.LegIntent, &payload); err == nil {
+				returnPayload := i.GetReturnPreTripLoungeIntent()
+				if returnPayload != nil {
+					payload.ReturnLounge = returnPayload
+				}
+				return &payload
+			}
+		}
+	}
+	return nil
+}
+
+func (i *BookingIntent) GetReturnPreTripLoungeIntent() *LoungeIntentPayload {
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeLoungePreReturn {
+			var payload LoungeIntentPayload
+			if err := json.Unmarshal(leg.LegIntent, &payload); err == nil {
+				return &payload
+			}
+		}
+	}
+	return nil
+}
+
+func (i *BookingIntent) GetTransitLoungeIntent() *LoungeIntentPayload {
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeTransitLounge {
+			var payload LoungeIntentPayload
+			if err := json.Unmarshal(leg.LegIntent, &payload); err == nil {
+				return &payload
+			}
+		}
+	}
+	return nil
+}
+
+func (i *BookingIntent) GetPostTripLoungeIntent() *LoungeIntentPayload {
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeLoungePostOutbound {
+			var payload LoungeIntentPayload
+			if err := json.Unmarshal(leg.LegIntent, &payload); err == nil {
+				returnPayload := i.GetReturnPostTripLoungeIntent()
+				if returnPayload != nil {
+					payload.ReturnLounge = returnPayload
+				}
+				return &payload
+			}
+		}
+	}
+	return nil
+}
+
+func (i *BookingIntent) GetReturnPostTripLoungeIntent() *LoungeIntentPayload {
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeLoungePostReturn {
+			var payload LoungeIntentPayload
+			if err := json.Unmarshal(leg.LegIntent, &payload); err == nil {
+				return &payload
+			}
+		}
+	}
+	return nil
+}
+
+// GetTransportIntents retrieves the transport intents
+func (i *BookingIntent) GetTransportIntents() []TransportIntentPayload {
+	var results []TransportIntentPayload
+	for _, leg := range i.Legs {
+		if leg.LegType == LegTypeTransport {
+			var payloads TransportIntentPayloads
+			if err := json.Unmarshal(leg.LegIntent, &payloads); err == nil {
+				for _, p := range payloads {
+					results = append(results, p)
+				}
+			}
+		}
+	}
+	return results
 }

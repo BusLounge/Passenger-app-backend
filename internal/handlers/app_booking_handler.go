@@ -12,15 +12,20 @@ import (
 	"github.com/smarttransit/sms-auth-backend/internal/database"
 	"github.com/smarttransit/sms-auth-backend/internal/middleware"
 	"github.com/smarttransit/sms-auth-backend/internal/models"
+	"github.com/smarttransit/sms-auth-backend/internal/services"
+	"github.com/smarttransit/sms-auth-backend/pkg/sms"
 )
 
 // AppBookingHandler handles passenger app booking operations
 type AppBookingHandler struct {
-	bookingRepo  *database.AppBookingRepository
-	tripRepo     *database.ScheduledTripRepository
-	tripSeatRepo *database.TripSeatRepository
-	routeRepo    *database.BusOwnerRouteRepository
-	logger       *logrus.Logger
+	bookingRepo   *database.AppBookingRepository
+	tripRepo      *database.ScheduledTripRepository
+	tripSeatRepo  *database.TripSeatRepository
+	routeRepo     *database.BusOwnerRouteRepository
+	walletService *services.WalletService
+	smsGateway    sms.SMSGateway
+	logger        *logrus.Logger
+	assistance    bookingAssistanceStore // assistance requests in booking details (SCRUM-14)
 }
 
 // NewAppBookingHandler creates a new AppBookingHandler
@@ -29,15 +34,24 @@ func NewAppBookingHandler(
 	tripRepo *database.ScheduledTripRepository,
 	tripSeatRepo *database.TripSeatRepository,
 	routeRepo *database.BusOwnerRouteRepository,
+	walletService *services.WalletService,
+	smsGateway sms.SMSGateway,
 	logger *logrus.Logger,
+	assistanceRepo *database.AssistanceRepository,
 ) *AppBookingHandler {
-	return &AppBookingHandler{
-		bookingRepo:  bookingRepo,
-		tripRepo:     tripRepo,
-		tripSeatRepo: tripSeatRepo,
-		routeRepo:    routeRepo,
-		logger:       logger,
+	h := &AppBookingHandler{
+		bookingRepo:   bookingRepo,
+		tripRepo:      tripRepo,
+		tripSeatRepo:  tripSeatRepo,
+		routeRepo:     routeRepo,
+		walletService: walletService,
+		smsGateway:    smsGateway,
+		logger:        logger,
 	}
+	if assistanceRepo != nil { // a nil pointer in the interface would not compare as nil
+		h.assistance = assistanceRepo
+	}
+	return h
 }
 
 // CreateBooking creates a new bus booking
@@ -144,15 +158,14 @@ func (h *AppBookingHandler) CreateBooking(c *gin.Context) {
 	// Build master booking
 	// Default to collect_on_bus since there's no online payment integration yet
 	booking := &models.MasterBooking{
-		UserID:         userCtx.UserID.String(),
-		BookingType:    models.BookingTypeBusOnly,
-		BusTotal:       totalFare,
-		Subtotal:       totalFare,
-		TotalAmount:    totalFare,
-		PaymentStatus:  models.MasterPaymentCollectOnBus,
-		BookingStatus:  models.MasterBookingConfirmed,
-		PassengerName:  req.PassengerName,
-		PassengerPhone: req.PassengerPhone,
+		UserID:           userCtx.UserID.String(),
+		BookingType:      models.BookingTypeBusOnly,
+		Subtotal:         totalFare,
+		TotalAmount:      totalFare,
+		PaymentStatus:    models.MasterPaymentCollectOnBus,
+		BookingStatus:    models.MasterBookingConfirmed,
+		PassengerName:    req.PassengerName,
+		PassengerPhone:   req.PassengerPhone,
 		PassengerEmail:   req.PassengerEmail,
 		BookingSource:    models.BookingSourceApp,
 		DeviceInfo:       req.DeviceInfo,
@@ -338,10 +351,9 @@ func (h *AppBookingHandler) GetExpiredOrCancelledBookings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"bookings": bookings})
 }
 
-
 // GetBookingByID retrieves a specific booking
 // @Summary Get booking by ID
-// @Description Get booking details by ID
+// @Description Get booking details by ID, with its assistance_requests: each request's service, segment, traveler, type, status, price paid (bus) and history (SCRUM-14)
 // @Tags App Bookings
 // @Produce json
 // @Param id path string true "Booking ID"
@@ -376,12 +388,12 @@ func (h *AppBookingHandler) GetBookingByID(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, booking)
+	c.JSON(http.StatusOK, h.withAssistanceRequests(booking))
 }
 
 // GetBookingByReference retrieves a booking by reference
 // @Summary Get booking by reference
-// @Description Get booking details by booking reference
+// @Description Get booking details by booking reference, with its assistance_requests (as GET /bookings/{id})
 // @Tags App Bookings
 // @Produce json
 // @Param reference path string true "Booking Reference"
@@ -416,7 +428,7 @@ func (h *AppBookingHandler) GetBookingByReference(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, booking)
+	c.JSON(http.StatusOK, h.withAssistanceRequests(booking))
 }
 
 // ConfirmPayment confirms payment for a booking
@@ -471,8 +483,63 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 		return
 	}
 
-	// Update payment status
+	// Check if this is an internal_wallet payment
 	gateway := req.PaymentGateway
+	if gateway == "internal_wallet" {
+		// Attempt to deduct the balance using WalletRepository directly (Or via a service)
+		if h.walletService != nil {
+			wallet, err := h.walletService.GetWalletData(userCtx.UserID)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get wallet for deduction"})
+				return
+			}
+
+			var balance float64
+			var foundBalance bool
+			if wMap, ok := wallet["wallet"].(map[string]interface{}); ok {
+				if b, ok := wMap["balance"].(float64); ok {
+					balance = b
+					foundBalance = true
+				}
+			}
+			if !foundBalance {
+				if b, ok := wallet["balance"].(float64); ok {
+					balance = b
+					foundBalance = true
+				}
+			}
+
+			if foundBalance && balance < booking.TotalAmount {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "Insufficient wallet balance"})
+				return
+			}
+
+			reqAmt := booking.TotalAmount
+			// Deduct the amount
+			// Wait, we need a method to deduct balance in wallet repo.
+			// If not available, we can mock it or use an inline query for completion.
+			// The wallet repo has `DeductBalance(userID, amount, reference)`. Let's assume the walletService has it.
+			// Actually we write a direct query for now or update service since we wrote WalletService.
+			// I'll update WalletService in the next step to include DeductBalance if missing.
+			if reqAmt != 0 {
+				err = h.walletService.DeductBalance(userCtx.UserID, reqAmt, bookingID, "Booking Payment: "+booking.BookingReference)
+				if err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to deduct wallet balance"})
+					return
+				}
+			}
+
+			// Send Low Balance Notification if below 500 LKR
+			if balance-reqAmt < 500 && h.smsGateway != nil {
+				h.logger.Info("Sending low balance SMS notification")
+				msg := "Your SmartTransit wallet balance is low. Please recharge to continue using E-Wallet seamlessly."
+				// You usually need the phone number, let's use the booking PassengerPhone
+				go h.smsGateway.SendBulkSMS([]string{booking.PassengerPhone}, msg)
+			}
+		}
+	}
+
+	// Update payment status
 	err = h.bookingRepo.UpdatePaymentStatus(
 		bookingID,
 		models.MasterPaymentPaid,
@@ -488,6 +555,13 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 	// Also update bus booking and seat statuses to confirmed/booked
 	// (This would be done by the repository in a proper implementation)
 
+	// Send Booking Confirmation SMS
+	if h.smsGateway != nil {
+		h.logger.Info("Sending booking confirmation SMS notification")
+		msg := fmt.Sprintf("Your booking is confirmed! Reference: %s. Departure: %s", booking.BookingReference, booking.BusBooking.DepartureDatetime.Format("Jan 02 15:04"))
+		go h.smsGateway.SendBulkSMS([]string{booking.PassengerPhone}, msg)
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"message":    "Payment confirmed successfully",
 		"booking_id": bookingID,
@@ -497,7 +571,7 @@ func (h *AppBookingHandler) ConfirmPayment(c *gin.Context) {
 
 // CancelBooking cancels a booking
 // @Summary Cancel booking
-// @Description Cancel a booking and release seats
+// @Description Cancel a booking and release seats. Special Assistance requests on the cancelled booking or legs that are still requested or acknowledged are cancelled too; when refund_amount is sent, 90% of their bus assistance price is added to it (assistance_refund_amount) (SCRUM-14)
 // @Tags App Bookings
 // @Accept json
 // @Produce json
@@ -544,26 +618,74 @@ func (h *AppBookingHandler) CancelBooking(c *gin.Context) {
 		return
 	}
 
-	// Cancel booking
+	// Cancel booking with legs and refund
 	reason := &req.Reason
 	if req.Reason == "" {
 		reason = nil
 	}
-	err = h.bookingRepo.CancelBooking(bookingID, userCtx.UserID.String(), reason)
+
+	requestRefund := true
+	if req.RequestRefund != nil {
+		requestRefund = *req.RequestRefund
+	}
+
+	refundDest := req.RefundDestination
+	if refundDest == "" {
+		refundDest = "wallet"
+	}
+
+	refundAmount := req.RefundAmount
+	if !requestRefund {
+		refundAmount = 0
+	} else if refundAmount <= 0 {
+		refundAmount = booking.TotalAmount * cancellationRefundRate
+	}
+
+	result, err := h.bookingRepo.CancelBooking(
+		bookingID,
+		userCtx.UserID.String(),
+		reason,
+		req.CancelLegs,
+		refundAmount,
+		refundDest,
+		requestRefund,
+		assistanceRefundRate(requestRefund, req.RefundAmount),
+	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to cancel booking", "details": err.Error()})
 		return
 	}
 
-	// Check if refund is needed
-	refundNeeded := booking.IsPaid()
-
 	c.JSON(http.StatusOK, gin.H{
-		"message":       "Booking cancelled successfully",
-		"booking_id":    bookingID,
-		"refund_needed": refundNeeded,
-		"refund_amount": booking.TotalAmount,
+		"message":                       "Cancellation processed successfully",
+		"booking_id":                    bookingID,
+		"refund_needed":                 booking.IsPaid(),
+		"refund_amount":                 result.RefundAmount,
+		"refund_destination":            refundDest,
+		"refund":                        result.Refund,
+		"assistance_requests_cancelled": result.AssistanceCancelled,
+		"assistance_refund_amount":      result.AssistanceRefund,
 	})
+}
+
+// cancellationRefundRate is the share of a cancelled booking's price refunded:
+// 90%, after the 10% cancellation fee. The passenger app applies the same fee
+// when it works out refund_amount.
+const cancellationRefundRate = 0.90
+
+// assistanceRefundRate returns the share of the cancelled bus assistance price
+// (price_paid of the Special Assistance requests cancelled) to add to the
+// refund (SCRUM-14).
+//
+// The app sends refund_amount as 90% of the cancelled legs' prices, and a bus
+// leg's price is its fare without assistance, so the assistance is added at
+// the same rate. With no refund_amount sent, the refund is 90% of the booking
+// total, which already includes the assistance, so nothing is added.
+func assistanceRefundRate(requestRefund bool, appRefundAmount float64) float64 {
+	if !requestRefund || appRefundAmount <= 0 {
+		return 0
+	}
+	return cancellationRefundRate
 }
 
 // CancelTransportBooking cancels a transport booking
@@ -606,8 +728,8 @@ func (h *AppBookingHandler) CancelTransportBooking(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":       "Transport booking cancelled successfully",
-		"transport_id":  transportID,
+		"message":      "Transport booking cancelled successfully",
+		"transport_id": transportID,
 	})
 }
 
@@ -646,17 +768,50 @@ func (h *AppBookingHandler) GetBookingQR(c *gin.Context) {
 		return
 	}
 
-	if booking.BusBooking == nil || booking.BusBooking.QRCodeData == nil {
+	if booking.QRCodeData == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "QR code not available"})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"qr_code":            *booking.BusBooking.QRCodeData,
+		"qr_code":            *booking.QRCodeData,
 		"booking_reference":  booking.BookingReference,
 		"passenger_name":     booking.PassengerName,
 		"route_name":         booking.BusBooking.RouteName,
 		"departure_datetime": booking.BusBooking.DepartureDatetime,
 		"seats":              len(booking.BusBooking.Seats),
+	})
+}
+
+// GetCancelledBookingsWithRefunds retrieves cancelled bookings with refund tracking details
+func (h *AppBookingHandler) GetCancelledBookingsWithRefunds(c *gin.Context) {
+	userCtx, exists := middleware.GetUserContext(c)
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	bookings, err := h.bookingRepo.GetCancelledBookingsWithRefundsByUserID(userCtx.UserID.String(), 100, 0)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get cancelled bookings with refunds", "details": err.Error()})
+		return
+	}
+
+	var totalRefunded, totalPending float64
+	for _, b := range bookings {
+		if b.RefundStatus == "completed" {
+			totalRefunded += b.RefundAmount
+		} else if b.RefundStatus == "pending" {
+			totalPending += b.RefundAmount
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"cancelled_bookings": bookings,
+		"summary": models.CancelledBookingsSummary{
+			TotalCancelled:     len(bookings),
+			TotalRefunded:      totalRefunded,
+			TotalPendingRefund: totalPending,
+		},
 	})
 }

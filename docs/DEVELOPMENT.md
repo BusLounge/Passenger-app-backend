@@ -199,7 +199,7 @@ router.GET("/api/users/:id", userHandler.GetUser)
 
 **Structure:**
 ```go
-// file: internal/services/user_service_test.go
+// file: test/auth/user_service_test.go
 func TestRegisterUser(t *testing.T) {
     // Arrange
     mockRepo := &MockUserRepository{}
@@ -276,7 +276,7 @@ curl -H "Authorization: Bearer YOUR_TOKEN" \
 **Shell Script Testing:**
 ```bash
 # Use provided test script
-bash test_search_api.sh
+bash test/scripts/test_search_api.sh
 ```
 
 ## Database Management

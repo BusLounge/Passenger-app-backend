@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -21,6 +22,8 @@ import (
 type BookingOrchestratorHandler struct {
 	orchestratorService *services.BookingOrchestratorService
 	payableService      *services.PAYableService
+	payhereService      *services.PayHereService
+	walletService       *services.WalletService
 	paymentAuditRepo    *database.PaymentAuditRepository
 	logger              *logrus.Logger
 }
@@ -29,15 +32,36 @@ type BookingOrchestratorHandler struct {
 func NewBookingOrchestratorHandler(
 	orchestratorService *services.BookingOrchestratorService,
 	payableService *services.PAYableService,
+	payhereService *services.PayHereService,
+	walletService *services.WalletService,
 	paymentAuditRepo *database.PaymentAuditRepository,
 	logger *logrus.Logger,
 ) *BookingOrchestratorHandler {
 	return &BookingOrchestratorHandler{
 		orchestratorService: orchestratorService,
 		payableService:      payableService,
+		payhereService:      payhereService,
+		walletService:       walletService,
 		paymentAuditRepo:    paymentAuditRepo,
 		logger:              logger,
 	}
+}
+
+// writeInvalidPreOrder answers 422 when err is a refused lounge pre-order
+// (another lounge's product, an inactive one, or an unknown one) and reports
+// whether it did.
+func writeInvalidPreOrder(c *gin.Context, err error) bool {
+	var preOrderErr *models.InvalidPreOrderError
+	if !errors.As(err, &preOrderErr) {
+		return false
+	}
+	c.JSON(http.StatusUnprocessableEntity, gin.H{
+		"error":      preOrderErr.Message,
+		"code":       "INVALID_PRE_ORDER",
+		"reason":     preOrderErr.Reason,
+		"product_id": preOrderErr.ProductID,
+	})
+	return true
 }
 
 // ============================================================================
@@ -56,6 +80,7 @@ func NewBookingOrchestratorHandler(
 // @Failure 400 {object} map[string]interface{} "Validation error or seats unavailable"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 409 {object} models.PartialAvailabilityError "Partial availability"
+// @Failure 422 {object} map[string]interface{} "A lounge pre-order names a product the lounge doesn't sell (code INVALID_PRE_ORDER)"
 // @Router /booking/intent [post]
 func (h *BookingOrchestratorHandler) CreateIntent(c *gin.Context) {
 	// Get user context from middleware
@@ -85,6 +110,9 @@ func (h *BookingOrchestratorHandler) CreateIntent(c *gin.Context) {
 				"unavailable": partialErr.Unavailable,
 				"message":     partialErr.Message,
 			})
+			return
+		}
+		if writeInvalidPreOrder(c, err) {
 			return
 		}
 
@@ -193,7 +221,7 @@ func (h *BookingOrchestratorHandler) ConfirmBooking(c *gin.Context) {
 	}
 
 	// Confirm booking
-	response, err := h.orchestratorService.ConfirmBooking(intentID, userID, req.PaymentReference)
+	response, err := h.orchestratorService.ConfirmBooking(intentID, userID, req.PaymentReference, req.PaymentGateway)
 	if err != nil {
 		if err.Error() == "intent not found" {
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
@@ -331,15 +359,19 @@ func (h *BookingOrchestratorHandler) CancelIntent(c *gin.Context) {
 
 // AddLoungeToIntentRequest represents the request to add lounges to an existing intent
 type AddLoungeToIntentRequest struct {
-	PreTripLounge  *models.LoungeIntentPayload `json:"pre_trip_lounge,omitempty"`
-	TransitLounge  *models.LoungeIntentPayload `json:"transit_lounge,omitempty"`
-	PostTripLounge *models.LoungeIntentPayload `json:"post_trip_lounge,omitempty"`
+	PreTripLounge        *models.LoungeIntentPayload `json:"pre_trip_lounge,omitempty"`
+	TransitLounge        *models.LoungeIntentPayload `json:"transit_lounge,omitempty"`
+	PostTripLounge       *models.LoungeIntentPayload `json:"post_trip_lounge,omitempty"`
+	ReturnPreTripLounge  *models.LoungeIntentPayload `json:"return_pre_trip_lounge,omitempty"`
+	ReturnPostTripLounge *models.LoungeIntentPayload `json:"return_post_trip_lounge,omitempty"`
 }
 
 // AddLoungeToIntent adds pre-trip and/or post-trip lounge to an existing bus intent
 // This keeps the seat hold active and extends the expiration time
 // @Summary Add lounge to existing intent
-// @Description Adds lounge(s) to an existing bus-only intent, extending the hold timer
+// @Description Adds lounge(s) to an existing bus-only intent, extending the hold timer.
+// @Description Prices are calculated on the server, as in create-intent: the lounge's price for the pricing type times the guests, plus each pre-order at the product's price.
+// @Description Prices sent in the request (price_per_guest, base_price, pre_order_total, total_price, and pre-order unit_price/total_price) are ignored.
 // @Tags Booking Orchestration
 // @Accept json
 // @Produce json
@@ -350,6 +382,7 @@ type AddLoungeToIntentRequest struct {
 // @Failure 400 {object} map[string]interface{} "Invalid request or intent status"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 404 {object} map[string]interface{} "Intent not found"
+// @Failure 422 {object} map[string]interface{} "A lounge pre-order names a product the lounge doesn't sell (code INVALID_PRE_ORDER)"
 // @Router /booking/intent/{intent_id}/add-lounge [patch]
 func (h *BookingOrchestratorHandler) AddLoungeToIntent(c *gin.Context) {
 	// Get user context from middleware
@@ -377,14 +410,17 @@ func (h *BookingOrchestratorHandler) AddLoungeToIntent(c *gin.Context) {
 	}
 
 	// Validate at least one lounge is provided
-	if req.PreTripLounge == nil && req.TransitLounge == nil && req.PostTripLounge == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one lounge (pre_trip_lounge, transit_lounge, or post_trip_lounge) must be provided"})
+	if req.PreTripLounge == nil && req.TransitLounge == nil && req.PostTripLounge == nil && req.ReturnPreTripLounge == nil && req.ReturnPostTripLounge == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one lounge (pre_trip_lounge, transit_lounge, post_trip_lounge, return_pre_trip_lounge, or return_post_trip_lounge) must be provided"})
 		return
 	}
 
 	// Add lounges to intent
-	response, err := h.orchestratorService.AddLoungeToIntent(intentID, userID, req.PreTripLounge, req.TransitLounge, req.PostTripLounge)
+	response, err := h.orchestratorService.AddLoungeToIntent(intentID, userID, req.PreTripLounge, req.TransitLounge, req.PostTripLounge, req.ReturnPreTripLounge, req.ReturnPostTripLounge)
 	if err != nil {
+		if writeInvalidPreOrder(c, err) {
+			return
+		}
 		errMsg := err.Error()
 		if errMsg == "intent not found" {
 			c.JSON(http.StatusNotFound, gin.H{"error": errMsg})
@@ -395,6 +431,13 @@ func (h *BookingOrchestratorHandler) AddLoungeToIntent(c *gin.Context) {
 			return
 		}
 		if strings.Contains(errMsg, "has expired") || strings.Contains(errMsg, "status") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
+			return
+		}
+		// Problems with the lounge sent (priced on the server, as in CreateIntent)
+		if errMsg == "lounge not found" || strings.Contains(errMsg, "temporarily closed") ||
+			strings.Contains(errMsg, "invalid lounge_id") || strings.Contains(errMsg, "invalid pricing type") ||
+			strings.Contains(errMsg, "is required") {
 			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 			return
 		}
@@ -584,6 +627,19 @@ func (h *BookingOrchestratorHandler) PaymentWebhook(c *gin.Context) {
 		"correlation_id": correlationID,
 	}).Info("PAYable status check response")
 
+	// If invoiceID starts with TRP-, confirm transport booking directly
+	if statusResp != nil && strings.HasPrefix(statusResp.GetInvoiceID(), "TRP-") {
+		paymentStatus := strings.ToUpper(statusResp.GetPaymentStatus())
+		if paymentStatus == "SUCCESS" {
+			err := h.orchestratorService.ConfirmTransportPaymentByRef(statusResp.GetInvoiceID(), statusResp.GetTransactionID())
+			if err != nil {
+				h.logger.WithError(err).Error("Failed to confirm transport booking from PAYable Webhook")
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "webhook acknowledged", "invoice_id": statusResp.GetInvoiceID()})
+		return
+	}
+
 	// FIRST: Look up intent by payment UID to check if already confirmed
 	intent, err := h.orchestratorService.GetIntentByPaymentUID(uid)
 
@@ -727,10 +783,12 @@ func (h *BookingOrchestratorHandler) PaymentWebhook(c *gin.Context) {
 		"correlation_id": correlationID,
 	}).Info("Confirming booking from webhook - amount verified")
 
+	gateway := "payable"
 	bookingResult, err := h.orchestratorService.ConfirmBooking(
 		intent.ID,
 		intent.UserID,
 		&statusResp.TransactionID,
+		&gateway,
 	)
 
 	if err != nil {
@@ -837,7 +895,7 @@ func (h *BookingOrchestratorHandler) PaymentReturn(c *gin.Context) {
 </head>
 <body>
     <div class="container">
-        <div class="success">✓</div>
+        <div class="success"></div>
         <h1>Payment Complete</h1>
         <p>Your payment has been processed successfully.</p>
         <p>You can close this window and return to the app.</p>
@@ -901,5 +959,210 @@ func (h *BookingOrchestratorHandler) GetMyIntents(c *gin.Context) {
 		"intents": intents,
 		"limit":   limit,
 		"offset":  offset,
+	})
+}
+
+// ============================================================================
+// PAYHERE WEBHOOK - POST /api/v1/payments/payhere/webhook
+// ============================================================================
+
+func (h *BookingOrchestratorHandler) PayHereWebhook(c *gin.Context) {
+	var payload services.PayHereWebhookPayload
+	if err := c.ShouldBind(&payload); err != nil {
+		h.logger.WithError(err).Error("Failed to bind PayHere webhook payload")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid payload"})
+		return
+	}
+
+	// 1. Verify MD5 Signature
+	if h.payhereService == nil {
+		h.logger.Error("PayHere service not configured")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Service misconfigured"})
+		return
+	}
+
+	if !h.payhereService.VerifyWebhook(payload) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Signature mismatch"})
+		return
+	}
+
+	// 2. Check if Payment is Successful
+	if payload.StatusCode != 2 { // 2 = Success in PayHere
+		h.logger.WithFields(logrus.Fields{
+			"order_id":    payload.OrderID,
+			"status_code": payload.StatusCode,
+		}).Warn("PayHere payment not successful")
+		c.JSON(http.StatusOK, gin.H{"message": "Acknowledged unsuccessful payment"})
+		return
+	}
+
+	// If OrderID starts with TRP-, confirm transport booking directly
+	if strings.HasPrefix(payload.OrderID, "TRP-") {
+		err := h.orchestratorService.ConfirmTransportPaymentByRef(payload.OrderID, payload.PaymentID)
+		if err != nil {
+			h.logger.WithError(err).Error("Failed to confirm transport booking from PayHere Webhook")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to confirm transport booking"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "Transport Booking Confirmed"})
+		return
+	}
+
+	// 3. Route to Wallet TopUp or Booking Confirmation
+	// Wallet top-up orders use "WAL-" prefix.
+	// custom_1 carries a descriptive tag ("wallet_topup") and custom_2 carries the User UUID.
+	isWalletTopUp := strings.HasPrefix(payload.OrderID, "WAL-") || payload.Custom1 == "wallet_topup"
+	if isWalletTopUp {
+		// Try custom_2 first (preferred — stores the actual User UUID), then fall back to custom_1
+		userIDStr := payload.Custom2
+		if userIDStr == "" {
+			userIDStr = payload.Custom1
+		}
+
+		userID, err := uuid.Parse(userIDStr)
+		if err != nil {
+			h.logger.WithFields(logrus.Fields{
+				"order_id": payload.OrderID,
+				"custom_1": payload.Custom1,
+				"custom_2": payload.Custom2,
+			}).Error("PayHere Webhook: Missing or invalid UserID for Wallet TopUp (expected UUID in custom_2)")
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid or missing UserID in webhook payload"})
+			return
+		}
+
+		err = h.walletService.ConfirmTopUp(userID, payload.PayHereAmount, payload.PaymentID)
+		if err != nil {
+			h.logger.WithError(err).WithFields(logrus.Fields{
+				"order_id": payload.OrderID,
+				"user_id":  userID,
+				"amount":   payload.PayHereAmount,
+			}).Error("Failed to confirm wallet top-up from PayHere Webhook")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to process wallet top-up"})
+			return
+		}
+
+		h.logger.WithFields(logrus.Fields{
+			"order_id":   payload.OrderID,
+			"user_id":    userID,
+			"amount":     payload.PayHereAmount,
+			"payment_id": payload.PaymentID,
+		}).Info("Wallet top-up confirmed via PayHere IPN")
+		c.JSON(http.StatusOK, gin.H{"message": "Wallet top-up successful"})
+		return
+	}
+
+	// Assume it is a Booking intent (e.g. INT-....)
+	// The OrderID from PayHere is the order_id we sent, which is the intentId (full UUID).
+	// Try to look up intent by payment_reference first, then by ID directly.
+	var intent *models.BookingIntent
+
+	// Try by payment_reference (e.g. "INT-d0411bcf")
+	intent, err := h.orchestratorService.GetIntentByPaymentUID(payload.OrderID)
+	if err != nil || intent == nil {
+		// Try parsing as a UUID and looking up by ID directly
+		if intentUUID, parseErr := uuid.Parse(payload.OrderID); parseErr == nil {
+			intent, _ = h.orchestratorService.GetIntentByID(intentUUID)
+		}
+	}
+
+	if intent == nil {
+		h.logger.WithField("order_id", payload.OrderID).Warn("Intent not found for PayHere webhook")
+		c.JSON(http.StatusOK, gin.H{"message": "Intent not found, maybe already processed"})
+		return
+	}
+
+	// Ensure amounts match exactly
+	if intent.TotalAmount != payload.PayHereAmount {
+		h.logger.Error("PayHere amount mismatch with Booking Intent!")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Amount mismatch"})
+		return
+	}
+
+	// Confirm the booking!
+	gateway := "payhere"
+	_, err = h.orchestratorService.ConfirmBooking(intent.ID, intent.UserID, &payload.PaymentID, &gateway)
+	if err != nil {
+		h.logger.WithError(err).Error("Failed to confirm booking from PayHere Webhook")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Booking confirmation failed"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "Booking Confirmed"})
+}
+
+// AddTransportToLoungeBooking handles adding transport to a lounge booking
+// @Summary Add transport to lounge booking
+// @Router /api/v1/lounge-bookings/{id}/transport [post]
+func (h *BookingOrchestratorHandler) AddTransportToLoungeBooking(c *gin.Context) {
+	h.addTransportToBooking(c, false)
+}
+
+// AddTransportToMasterBooking handles adding transport to a master booking
+// @Summary Add transport to master booking
+// @Router /api/v1/bookings/{id}/transport [post]
+func (h *BookingOrchestratorHandler) AddTransportToMasterBooking(c *gin.Context) {
+	h.addTransportToBooking(c, true)
+}
+
+func (h *BookingOrchestratorHandler) addTransportToBooking(c *gin.Context, isMaster bool) {
+	userCtx, exists := middleware.GetUserContext(c)
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "user not authenticated"})
+		return
+	}
+
+	bookingID := c.Param("id")
+	if bookingID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "booking id is required"})
+		return
+	}
+
+	var req models.AddTransportRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body: " + err.Error()})
+		return
+	}
+
+	var masterID *string
+	var loungeID *string
+
+	if isMaster {
+		masterID = &bookingID
+	} else {
+		loungeID = &bookingID
+	}
+
+	resp, err := h.orchestratorService.AddTransportToBooking(userCtx.UserID.String(), masterID, loungeID, &req)
+	if err != nil {
+		h.logger.WithError(err).Error("Failed to add transport to booking")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, resp)
+}
+
+// ConfirmTransportPayment handles POST /api/v1/transport/:id/confirm-payment
+func (h *BookingOrchestratorHandler) ConfirmTransportPayment(c *gin.Context) {
+	transportID := c.Param("id")
+	if transportID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "transport id is required"})
+		return
+	}
+
+	var req struct {
+		PaymentReference string `json:"payment_reference"`
+		Gateway          string `json:"gateway"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	err := h.orchestratorService.ConfirmTransportPayment(transportID, req.PaymentReference)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "Transport payment confirmed successfully",
+		"status":  "confirmed",
 	})
 }

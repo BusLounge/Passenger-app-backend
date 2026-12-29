@@ -81,8 +81,7 @@ func (p *RoutePermit) IsValid() bool {
 // IsExpiringSoon checks if the permit is expiring within 30 days
 func (p *RoutePermit) IsExpiringSoon() bool {
 	now := time.Now()
-	daysUntilExpiry := int(p.ExpiryDate.Sub(now).Hours() / 24)
-	return daysUntilExpiry <= 30 && daysUntilExpiry > 0
+	return now.Before(p.ExpiryDate) && !p.ExpiryDate.After(now.AddDate(0, 0, 30))
 }
 
 // DaysUntilExpiry returns the number of days until the permit expires
