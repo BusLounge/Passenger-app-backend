@@ -421,7 +421,7 @@ func (h *AuthHandler) VerifyOTP(c *gin.Context) {
 	}
 
 	// Store refresh token in database
-	expiresAt := time.Now().Add(7 * 24 * time.Hour) // 7 days
+	expiresAt := time.Now().Add(h.config.JWT.RefreshTokenExpiry)
 
 	// Get device info from request if provided
 	deviceID := c.GetHeader("X-Device-ID")
@@ -636,7 +636,7 @@ func (h *AuthHandler) VerifyOTPStaff(c *gin.Context) {
 	}
 
 	// Store refresh token in database
-	expiresAt := time.Now().Add(7 * 24 * time.Hour) // 7 days
+	expiresAt := time.Now().Add(h.config.JWT.RefreshTokenExpiry)
 
 	// Get device info from request if provided
 	deviceID := c.GetHeader("X-Device-ID")
@@ -890,7 +890,7 @@ func (h *AuthHandler) VerifyOTPLoungeOwner(c *gin.Context, loungeOwnerRepo *data
 	}
 
 	// Store refresh token in database
-	expiresAt := time.Now().Add(7 * 24 * time.Hour) // 7 days
+	expiresAt := time.Now().Add(h.config.JWT.RefreshTokenExpiry)
 
 	// Get device info from request if provided
 	deviceID := c.GetHeader("X-Device-ID")
@@ -1467,8 +1467,9 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
+	deviceID, deviceType := refreshDevice(c, req)
 	log.Printf(" REFRESH TOKEN REQUEST: Token length: %d, DeviceID: %s, DeviceType: %s",
-		len(req.RefreshToken), req.DeviceID, req.DeviceType)
+		len(req.RefreshToken), deviceID, deviceType)
 
 	// Validate refresh token
 	claims, err := h.jwtService.ValidateRefreshToken(req.RefreshToken)
@@ -1488,7 +1489,7 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		claims.UserID, claims.Phone)
 
 	// Check if token is revoked in database
-	revoked, err := h.refreshTokenRepository.IsTokenRevoked(req.RefreshToken)
+	storedToken, err := h.refreshTokenRepository.GetRefreshToken(req.RefreshToken)
 	if err != nil {
 		log.Printf("ERROR: REFRESH TOKEN ERROR: Failed to check if token is revoked - %v", err)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{
@@ -1498,13 +1499,32 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	if revoked {
+	if storedToken != nil && isRefreshTokenReuse(storedToken, time.Now()) {
+		h.endAllSessions(c, storedToken, "token_reused")
+		return
+	}
+
+	// A token that isn't in the database counts as revoked
+	if storedToken == nil || storedToken.Revoked {
 		log.Printf("ERROR: REFRESH TOKEN ERROR: Token has been revoked for user: %s", claims.UserID)
 		c.JSON(http.StatusUnauthorized, ErrorResponse{
 			Error:   "token_revoked",
 			Message: "Refresh token has been revoked",
 		})
 		return
+	}
+
+	if isOtherDevice(storedToken, deviceID) {
+		h.endAllSessions(c, storedToken, "device_mismatch")
+		return
+	}
+
+	// The new token stays tied to the same device when the app doesn't send one
+	if deviceID == "" {
+		deviceID = storedToken.DeviceID.String
+	}
+	if deviceType == "" {
+		deviceType = storedToken.DeviceType.String
 	}
 
 	log.Printf("REFRESH TOKEN: Token is not revoked, fetching user: %s", claims.UserID)
@@ -1575,13 +1595,13 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 	// Store new refresh token in database BEFORE revoking old one
 	clientIP := utils.GetRealIP(c)
 	userAgent := utils.GetUserAgent(c)
-	expiresAt := time.Now().Add(7 * 24 * time.Hour) // 7 days
+	expiresAt := time.Now().Add(h.config.JWT.RefreshTokenExpiry)
 
 	err = h.refreshTokenRepository.StoreRefreshToken(
 		user.ID,
 		newRefreshToken,
-		req.DeviceID,
-		req.DeviceType,
+		deviceID,
+		deviceType,
 		clientIP,
 		userAgent,
 		expiresAt,
