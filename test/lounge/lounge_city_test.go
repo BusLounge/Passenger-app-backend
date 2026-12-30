@@ -53,7 +53,7 @@ func TestLoungesByCity_ReturnsLounges(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			r, mock := setupCityLounges(t)
 			id := "5eed0000-0000-0013-0007-000000000001"
-			mock.ExpectQuery("FROM lounges").WithArgs("Colombo Fort", 15000.0).
+			mock.ExpectQuery("FROM lounges").WithArgs("Colombo Fort", 3000.0, "{}", nil, false).
 				WillReturnRows(cityLoungeRows().AddRow(id, id, "Fort Lounge", "Colombo", "6.93", "500.00",
 					[]byte(`["wifi","special_assistance"]`), nil, "approved", true, time.Now(), time.Now()))
 
@@ -84,6 +84,29 @@ func TestLoungesByCity_NoMatchReturnsEmptyList(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.JSONEq(t, `{"lounges":[],"city":"Nowhere","total":0}`, w.Body.String())
+}
+
+func TestLoungesByCity_PassesTripRoutes(t *testing.T) {
+	const r1, r2 = "5eed0000-0000-0013-0001-000000000001", "5eed0000-0000-0013-0001-000000000002"
+	for _, path := range cityPaths {
+		r, mock := setupCityLounges(t)
+
+		mock.ExpectQuery("FROM lounges").
+			WithArgs("Kandy", 3000.0, `{"`+r1+`","`+r2+`"}`, nil, true).WillReturnRows(cityLoungeRows())
+		assert.Equal(t, http.StatusOK, getPath(r, path+"?city=Kandy&routeIds="+r1+","+r2).Code)
+
+		mock.ExpectQuery("FROM lounges").
+			WithArgs("Kandy", 3000.0, "{}", r1, true).WillReturnRows(cityLoungeRows())
+		assert.Equal(t, http.StatusOK, getPath(r, path+"?city=Kandy&tripId="+r1).Code)
+
+		assert.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestLoungesByCity_RejectsBadIDs(t *testing.T) {
+	r, _ := setupCityLounges(t)
+	assert.Equal(t, http.StatusBadRequest, getPath(r, cityPaths[0]+"?city=Kandy&routeIds=abc").Code)
+	assert.Equal(t, http.StatusBadRequest, getPath(r, cityPaths[0]+"?city=Kandy&tripId=abc").Code)
 }
 
 func TestLoungesByCity_Errors(t *testing.T) {

@@ -1304,10 +1304,13 @@ func (h *LoungeHandler) GetLoungesNearStop(c *gin.Context) {
 
 // GetLoungesByOriginCity handles GET /api/v1/lounges/by-origin-city?city=<city>
 // @Summary Get lounges in the city a trip starts from
-// @Description Returns active lounges near the stops matching the city name, best rated first, then cheapest. For use without GPS.
+// @Description Returns active lounges registered on the trip's route and within 3 km of its stop matching the city name, best rated first, then cheapest. For use without GPS.
+// @Description Give routeIds or tripId; without either, every active route is searched.
 // @Tags Lounges
 // @Produce json
-// @Param city query string true "City or stop name"
+// @Param city     query string true  "City or stop name"
+// @Param routeIds query string false "Comma-separated master route IDs (UUIDs) the trip runs on"
+// @Param tripId   query string false "Scheduled trip ID (UUID), when the route ID is not known"
 // @Success 200 {object} map[string]interface{}
 // @Failure 400 {object} ErrorResponse
 // @Failure 500 {object} ErrorResponse
@@ -1318,10 +1321,13 @@ func (h *LoungeHandler) GetLoungesByOriginCity(c *gin.Context) {
 
 // GetLoungesByDestinationCity handles GET /api/v1/lounges/by-destination-city?city=<city>
 // @Summary Get lounges in the city a trip ends in
-// @Description Returns active lounges near the stops matching the city name, best rated first, then cheapest. For use without GPS.
+// @Description Returns active lounges registered on the trip's route and within 3 km of its stop matching the city name, best rated first, then cheapest. For use without GPS.
+// @Description Give routeIds or tripId; without either, every active route is searched.
 // @Tags Lounges
 // @Produce json
-// @Param city query string true "City or stop name"
+// @Param city     query string true  "City or stop name"
+// @Param routeIds query string false "Comma-separated master route IDs (UUIDs) the trip runs on"
+// @Param tripId   query string false "Scheduled trip ID (UUID), when the route ID is not known"
 // @Success 200 {object} map[string]interface{}
 // @Failure 400 {object} ErrorResponse
 // @Failure 500 {object} ErrorResponse
@@ -1342,7 +1348,31 @@ func (h *LoungeHandler) respondWithCityLounges(c *gin.Context) {
 		return
 	}
 
-	lounges, err := h.loungeRepo.GetLoungesByCity(city)
+	var scope database.CityLoungeScope
+	for _, part := range splitAndTrim(c.Query("routeIds"), ",") {
+		id, err := uuid.Parse(part)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, ErrorResponse{
+				Error:   "invalid_id",
+				Message: "routeIds must be comma-separated UUIDs",
+			})
+			return
+		}
+		scope.RouteIDs = append(scope.RouteIDs, id)
+	}
+	if tripID := strings.TrimSpace(c.Query("tripId")); tripID != "" {
+		id, err := uuid.Parse(tripID)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, ErrorResponse{
+				Error:   "invalid_id",
+				Message: "tripId must be a UUID",
+			})
+			return
+		}
+		scope.TripID = &id
+	}
+
+	lounges, err := h.loungeRepo.GetLoungesByCity(city, scope)
 	if err != nil {
 		log.Printf("ERROR: Failed to get lounges by city %q: %v", city, err)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{

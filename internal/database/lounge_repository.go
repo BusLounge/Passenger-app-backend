@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
 	"github.com/smarttransit/sms-auth-backend/internal/models"
 )
 
@@ -472,56 +473,60 @@ func (r *LoungeRepository) GetLoungesNearStop(masterRouteID uuid.UUID, passenger
 	return lounges, nil
 }
 
-// cityLoungeRadiusMeters is how far a lounge may be from a city's stop and still
-// count as a lounge of that city. Same 15 km the passenger app uses with GPS.
-const cityLoungeRadiusMeters = 15000.0
+// cityLoungeRadiusMeters is how far a lounge may be from the passenger's stop: a
+// short ride away. It is a strict limit, never widened when nothing is found.
+const cityLoungeRadiusMeters = 3000.0
 
-// GetLoungesByCity retrieves active lounges in a city, found by name only (no GPS
-// from the caller).
+// CityLoungeScope says which routes the passenger's trip runs on. The zero value
+// means the caller did not say (older app versions), so every active route counts.
+type CityLoungeScope struct {
+	RouteIDs []uuid.UUID // master route IDs
+	TripID   *uuid.UUID  // scheduled trip whose route counts too
+}
+
+// GetLoungesByCity retrieves active lounges by city or stop name, for when the
+// caller has no GPS position: the matching stop stands in for the pickup point.
 //
-// The city is matched against the stops of active routes: by stop name, and by
-// origin_city / destination_city for a route's first / last stop. Matching ignores
-// case and punctuation. Exact matches win; only when there are none do names that
-// start with the other count ("Colombo" and "Colombo Fort"), so "Galle" does not
-// pick up "Galle Road" when a Galle stop exists.
+// A lounge is returned only when it is registered on one of the trip's routes and is
+// within 3 km of a matching stop on that same route. Lounges and stops without
+// coordinates are left out, because the distance cannot be checked.
 //
-// A lounge on the matched route is returned when it is within 15 km of the matched
-// stop. If either has no coordinates, it must be registered next to that stop.
-// Being on the route is not enough: the route's other end is a different city.
-func (r *LoungeRepository) GetLoungesByCity(city string) ([]models.Lounge, error) {
+// Stop names are matched ignoring case and punctuation. Exact matches win; only when
+// there are none do names that start with the other count ("Colombo" and "Colombo
+// Fort"). master_routes.origin_city and destination_city are not used: some routes'
+// first or last stop is in another city ("Colombo - Galle" starts at Ambalangoda).
+func (r *LoungeRepository) GetLoungesByCity(city string, scope CityLoungeScope) ([]models.Lounge, error) {
 	const query = `
 		WITH input AS (
 			SELECT TRIM(REGEXP_REPLACE(LOWER($1::text), '[[:punct:][:space:]]+', ' ', 'g')) AS city
 		),
+		trip_routes AS (
+			SELECT UNNEST($3::uuid[]) AS route_id
+			UNION
+			SELECT COALESCE(bor.master_route_id, rp.master_route_id)
+			FROM scheduled_trips st
+			LEFT JOIN bus_owner_routes bor ON bor.id = st.bus_owner_route_id
+			LEFT JOIN route_permits rp ON rp.id = st.permit_id
+			WHERE st.id = $4::uuid
+		),
 		stops AS (
-			SELECT s.id, s.master_route_id, s.stop_name, s.latitude, s.longitude,
-			       mr.origin_city, mr.destination_city,
-			       s.stop_order = MIN(s.stop_order) OVER (PARTITION BY s.master_route_id) AS is_first,
-			       s.stop_order = MAX(s.stop_order) OVER (PARTITION BY s.master_route_id) AS is_last
+			SELECT s.master_route_id, s.latitude::double precision AS lat, s.longitude::double precision AS lng,
+			       TRIM(REGEXP_REPLACE(LOWER(s.stop_name), '[[:punct:][:space:]]+', ' ', 'g')) AS name
 			FROM master_route_stops s
 			INNER JOIN master_routes mr ON mr.id = s.master_route_id
 			WHERE mr.is_active = true
-		),
-		stop_names AS (
-			SELECT id, master_route_id, latitude, longitude, stop_name AS name FROM stops
-			UNION ALL
-			SELECT id, master_route_id, latitude, longitude, origin_city FROM stops WHERE is_first
-			UNION ALL
-			SELECT id, master_route_id, latitude, longitude, destination_city FROM stops WHERE is_last
-		),
-		normalised AS (
-			SELECT id, master_route_id, latitude, longitude,
-			       TRIM(REGEXP_REPLACE(LOWER(name), '[[:punct:][:space:]]+', ' ', 'g')) AS name
-			FROM stop_names
+			  AND s.latitude IS NOT NULL
+			  AND s.longitude IS NOT NULL
+			  AND ($5::boolean = false OR s.master_route_id IN (SELECT route_id FROM trip_routes))
 		),
 		ranked AS (
-			SELECT n.*, CASE WHEN n.name = i.city THEN 0 ELSE 1 END AS match_rank
-			FROM normalised n
+			SELECT s.*, CASE WHEN s.name = i.city THEN 0 ELSE 1 END AS match_rank
+			FROM stops s
 			CROSS JOIN input i
-			WHERE i.city <> '' AND n.name <> ''
-			  AND (n.name = i.city
-			       OR STARTS_WITH(n.name, i.city || ' ')
-			       OR STARTS_WITH(i.city, n.name || ' '))
+			WHERE i.city <> '' AND s.name <> ''
+			  AND (s.name = i.city
+			       OR STARTS_WITH(s.name, i.city || ' ')
+			       OR STARTS_WITH(i.city, s.name || ' '))
 		),
 		city_stops AS (
 			SELECT * FROM ranked WHERE match_rank = (SELECT MIN(match_rank) FROM ranked)
@@ -534,27 +539,36 @@ func (r *LoungeRepository) GetLoungesByCity(city string) ([]models.Lounge, error
 		FROM lounges l
 		WHERE l.status = 'approved'
 		  AND l.is_operational = true
+		  AND l.latitude IS NOT NULL
+		  AND l.longitude IS NOT NULL
 		  AND EXISTS (
 		      SELECT 1
 		      FROM lounge_routes lr
 		      INNER JOIN city_stops cs ON cs.master_route_id = lr.master_route_id
 		      WHERE lr.lounge_id = l.id
-		        AND CASE
-		            WHEN l.latitude IS NULL OR l.longitude IS NULL
-		              OR cs.latitude IS NULL OR cs.longitude IS NULL
-		            THEN cs.id IN (lr.stop_before_id, lr.stop_after_id)
-		            ELSE 6371000.0 * 2 * ASIN(SQRT(LEAST(1.0,
-		                POWER(SIN(RADIANS((l.latitude - cs.latitude)::double precision / 2)), 2) +
-		                COS(RADIANS(cs.latitude::double precision)) * COS(RADIANS(l.latitude::double precision)) *
-		                POWER(SIN(RADIANS((l.longitude - cs.longitude)::double precision / 2)), 2)
-		            ))) <= $2
-		        END
+		        AND 6371000.0 * 2 * ASIN(SQRT(LEAST(1.0,
+		            POWER(SIN(RADIANS((l.latitude::double precision - cs.lat) / 2)), 2) +
+		            COS(RADIANS(cs.lat)) * COS(RADIANS(l.latitude::double precision)) *
+		            POWER(SIN(RADIANS((l.longitude::double precision - cs.lng) / 2)), 2)
+		        ))) <= $2
 		  )
 		ORDER BY l.average_rating DESC NULLS LAST, l.price_1_hour ASC NULLS LAST, l.lounge_name
 	`
 
+	routeIDs := make([]string, len(scope.RouteIDs))
+	for i, id := range scope.RouteIDs {
+		routeIDs[i] = id.String()
+	}
+	var tripID *string
+	if scope.TripID != nil {
+		id := scope.TripID.String()
+		tripID = &id
+	}
+	scoped := len(routeIDs) > 0 || tripID != nil
+
 	var lounges []models.Lounge
-	if err := r.db.Select(&lounges, query, city, cityLoungeRadiusMeters); err != nil {
+	err := r.db.Select(&lounges, query, city, cityLoungeRadiusMeters, pq.Array(routeIDs), tripID, scoped)
+	if err != nil {
 		return nil, fmt.Errorf("failed to get lounges by city: %w", err)
 	}
 	return lounges, nil
