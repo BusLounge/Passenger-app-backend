@@ -472,6 +472,94 @@ func (r *LoungeRepository) GetLoungesNearStop(masterRouteID uuid.UUID, passenger
 	return lounges, nil
 }
 
+// cityLoungeRadiusMeters is how far a lounge may be from a city's stop and still
+// count as a lounge of that city. Same 15 km the passenger app uses with GPS.
+const cityLoungeRadiusMeters = 15000.0
+
+// GetLoungesByCity retrieves active lounges in a city, found by name only (no GPS
+// from the caller).
+//
+// The city is matched against the stops of active routes: by stop name, and by
+// origin_city / destination_city for a route's first / last stop. Matching ignores
+// case and punctuation. Exact matches win; only when there are none do names that
+// start with the other count ("Colombo" and "Colombo Fort"), so "Galle" does not
+// pick up "Galle Road" when a Galle stop exists.
+//
+// A lounge on the matched route is returned when it is within 15 km of the matched
+// stop. If either has no coordinates, it must be registered next to that stop.
+// Being on the route is not enough: the route's other end is a different city.
+func (r *LoungeRepository) GetLoungesByCity(city string) ([]models.Lounge, error) {
+	const query = `
+		WITH input AS (
+			SELECT TRIM(REGEXP_REPLACE(LOWER($1::text), '[[:punct:][:space:]]+', ' ', 'g')) AS city
+		),
+		stops AS (
+			SELECT s.id, s.master_route_id, s.stop_name, s.latitude, s.longitude,
+			       mr.origin_city, mr.destination_city,
+			       s.stop_order = MIN(s.stop_order) OVER (PARTITION BY s.master_route_id) AS is_first,
+			       s.stop_order = MAX(s.stop_order) OVER (PARTITION BY s.master_route_id) AS is_last
+			FROM master_route_stops s
+			INNER JOIN master_routes mr ON mr.id = s.master_route_id
+			WHERE mr.is_active = true
+		),
+		stop_names AS (
+			SELECT id, master_route_id, latitude, longitude, stop_name AS name FROM stops
+			UNION ALL
+			SELECT id, master_route_id, latitude, longitude, origin_city FROM stops WHERE is_first
+			UNION ALL
+			SELECT id, master_route_id, latitude, longitude, destination_city FROM stops WHERE is_last
+		),
+		normalised AS (
+			SELECT id, master_route_id, latitude, longitude,
+			       TRIM(REGEXP_REPLACE(LOWER(name), '[[:punct:][:space:]]+', ' ', 'g')) AS name
+			FROM stop_names
+		),
+		ranked AS (
+			SELECT n.*, CASE WHEN n.name = i.city THEN 0 ELSE 1 END AS match_rank
+			FROM normalised n
+			CROSS JOIN input i
+			WHERE i.city <> '' AND n.name <> ''
+			  AND (n.name = i.city
+			       OR STARTS_WITH(n.name, i.city || ' ')
+			       OR STARTS_WITH(i.city, n.name || ' '))
+		),
+		city_stops AS (
+			SELECT * FROM ranked WHERE match_rank = (SELECT MIN(match_rank) FROM ranked)
+		)
+		SELECT l.id, l.lounge_owner_id, l.lounge_name, l.description, l.address, l.state, l.country,
+		       l.postal_code, l.latitude, l.longitude, l.contact_phone, l.capacity,
+		       l.price_1_hour, l.price_2_hours, l.price_3_hours, l.price_until_bus,
+		       l.amenities, l.images, l.status, l.is_operational, l.average_rating,
+		       l.created_at, l.updated_at
+		FROM lounges l
+		WHERE l.status = 'approved'
+		  AND l.is_operational = true
+		  AND EXISTS (
+		      SELECT 1
+		      FROM lounge_routes lr
+		      INNER JOIN city_stops cs ON cs.master_route_id = lr.master_route_id
+		      WHERE lr.lounge_id = l.id
+		        AND CASE
+		            WHEN l.latitude IS NULL OR l.longitude IS NULL
+		              OR cs.latitude IS NULL OR cs.longitude IS NULL
+		            THEN cs.id IN (lr.stop_before_id, lr.stop_after_id)
+		            ELSE 6371000.0 * 2 * ASIN(SQRT(LEAST(1.0,
+		                POWER(SIN(RADIANS((l.latitude - cs.latitude)::double precision / 2)), 2) +
+		                COS(RADIANS(cs.latitude::double precision)) * COS(RADIANS(l.latitude::double precision)) *
+		                POWER(SIN(RADIANS((l.longitude - cs.longitude)::double precision / 2)), 2)
+		            ))) <= $2
+		        END
+		  )
+		ORDER BY l.average_rating DESC NULLS LAST, l.price_1_hour ASC NULLS LAST, l.lounge_name
+	`
+
+	var lounges []models.Lounge
+	if err := r.db.Select(&lounges, query, city, cityLoungeRadiusMeters); err != nil {
+		return nil, fmt.Errorf("failed to get lounges by city: %w", err)
+	}
+	return lounges, nil
+}
+
 // GetDistinctStates retrieves all distinct states from active lounges
 func (r *LoungeRepository) GetDistinctStates() ([]string, error) {
 	var states []string

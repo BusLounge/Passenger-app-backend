@@ -645,6 +645,10 @@ func main() {
 			lounges.GET("/by-multiple-routes", loungeHandler.GetLoungesByMultipleRoutes)
 			logger.Info("  GET /api/v1/lounges/by-route-near (public)")
 			lounges.GET("/by-route-near", loungeHandler.GetLoungesByRouteNear)
+			logger.Info("  GET /api/v1/lounges/by-origin-city (public)")
+			lounges.GET("/by-origin-city", loungeHandler.GetLoungesByOriginCity)
+			logger.Info("  GET /api/v1/lounges/by-destination-city (public)")
+			lounges.GET("/by-destination-city", loungeHandler.GetLoungesByDestinationCity)
 			logger.Info("  GET /api/v1/lounges/near-stop/:routeId/:stopId (public)")
 			lounges.GET("/near-stop/:routeId/:stopId", loungeHandler.GetLoungesNearStop)
 			// Using the 'near-stop' pattern to bypass Choreo gateway restrictions

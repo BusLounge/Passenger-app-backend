@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -1299,4 +1300,105 @@ func (h *LoungeHandler) GetLoungesNearStop(c *gin.Context) {
 		"max_distance": maxDistance,
 		"total":        len(response),
 	})
+}
+
+// GetLoungesByOriginCity handles GET /api/v1/lounges/by-origin-city?city=<city>
+// @Summary Get lounges in the city a trip starts from
+// @Description Returns active lounges near the stops matching the city name, best rated first, then cheapest. For use without GPS.
+// @Tags Lounges
+// @Produce json
+// @Param city query string true "City or stop name"
+// @Success 200 {object} map[string]interface{}
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /lounges/by-origin-city [get]
+func (h *LoungeHandler) GetLoungesByOriginCity(c *gin.Context) {
+	h.respondWithCityLounges(c)
+}
+
+// GetLoungesByDestinationCity handles GET /api/v1/lounges/by-destination-city?city=<city>
+// @Summary Get lounges in the city a trip ends in
+// @Description Returns active lounges near the stops matching the city name, best rated first, then cheapest. For use without GPS.
+// @Tags Lounges
+// @Produce json
+// @Param city query string true "City or stop name"
+// @Success 200 {object} map[string]interface{}
+// @Failure 400 {object} ErrorResponse
+// @Failure 500 {object} ErrorResponse
+// @Router /lounges/by-destination-city [get]
+func (h *LoungeHandler) GetLoungesByDestinationCity(c *gin.Context) {
+	h.respondWithCityLounges(c)
+}
+
+// respondWithCityLounges serves both city endpoints. Buses run a route in both
+// directions, so a city has the same lounges whether the trip starts or ends there.
+func (h *LoungeHandler) respondWithCityLounges(c *gin.Context) {
+	city := strings.TrimSpace(c.Query("city"))
+	if city == "" {
+		c.JSON(http.StatusBadRequest, ErrorResponse{
+			Error:   "missing_param",
+			Message: "city query parameter is required",
+		})
+		return
+	}
+
+	lounges, err := h.loungeRepo.GetLoungesByCity(city)
+	if err != nil {
+		log.Printf("ERROR: Failed to get lounges by city %q: %v", city, err)
+		c.JSON(http.StatusInternalServerError, ErrorResponse{
+			Error:   "database_error",
+			Message: "Failed to retrieve lounges",
+		})
+		return
+	}
+
+	response := make([]gin.H, 0, len(lounges))
+	for _, lounge := range lounges {
+		response = append(response, loungeListItem(lounge))
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"lounges": response,
+		"city":    city,
+		"total":   len(response),
+	})
+}
+
+// loungeListItem is the lounge JSON the passenger lounge lists return.
+func loungeListItem(lounge models.Lounge) gin.H {
+	var amenities []string
+	if len(lounge.Amenities) > 0 {
+		json.Unmarshal(lounge.Amenities, &amenities)
+	}
+	if amenities == nil {
+		amenities = []string{}
+	}
+	var images []string
+	if len(lounge.Images) > 0 {
+		json.Unmarshal(lounge.Images, &images)
+	}
+	if images == nil {
+		images = []string{}
+	}
+	return gin.H{
+		"id":              lounge.ID,
+		"lounge_owner_id": lounge.LoungeOwnerID,
+		"lounge_name":     lounge.LoungeName,
+		"description":     lounge.Description.String,
+		"address":         lounge.Address,
+		"contact_phone":   lounge.ContactPhone.String,
+		"latitude":        lounge.Latitude.String,
+		"longitude":       lounge.Longitude.String,
+		"capacity":        lounge.Capacity.Int64,
+		"price_1_hour":    lounge.Price1Hour.String,
+		"price_2_hours":   lounge.Price2Hours.String,
+		"price_3_hours":   lounge.Price3Hours.String,
+		"price_until_bus": lounge.PriceUntilBus.String,
+		"status":          lounge.Status,
+		"is_operational":  lounge.IsOperational,
+		"amenities":       amenities,
+		"images":          images,
+		"average_rating":  lounge.AverageRating.String,
+		"state":           lounge.State.String,
+	}
 }
